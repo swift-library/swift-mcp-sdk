@@ -627,10 +627,8 @@ struct SSEEvent: Sendable {
 package enum JSONRPCMessageKind: Decodable {
     case request(id: ID, method: String)
     case notification(method: String)
-    /// A response; `id` is `nil` for an error response whose `id` is
-    /// `null`, which answers a request whose `id` could not be read and
-    /// names no request (JSON-RPC 2.0 §5). A response may also carry a
-    /// `method`, which is ignored.
+    /// A response; a null or unreadable `id` names no pending request.
+    /// A response may also carry a `method`, which is ignored.
     case response(id: ID?)
     /// An answer (a `result` or an `error`) whose `id` is a string or an
     /// integer but whose `jsonrpc` is not `"2.0"`. It is answered with
@@ -765,6 +763,12 @@ package enum JSONRPCMessageKind: Decodable {
                 return
             }
             self = .response(id: id)
+        } else if !container.contains(.method), container.contains(.id), !isNull,
+            container.contains(.result) || container.contains(.error),
+            (try? container.decode(String.self, forKey: .jsonrpc)) == "2.0"
+        {
+            // A response with an unreadable ID still does not get a reply.
+            self = .response(id: nil)
         } else {
             throw DecodingError.dataCorrupted(
                 DecodingError.Context(
@@ -801,14 +805,20 @@ package enum JSONRPCMessageKind: Decodable {
         String(cString: number.objCType) == "c"
     }
 
-    /// The `requestId` of a `notifications/cancelled` message, read like a
-    /// request's ID, or `nil` for any other message.
+    /// Reads the target of a cancellation after decoding its entire payload.
     static func cancelledRequestID(in data: Data) -> ID? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            json["method"] as? String == CancelledNotification.name,
-            let params = json["params"] as? [String: Any]
+        guard let notification = try? JSONDecoder().decode(AnyMessage.self, from: data),
+            notification.method == CancelledNotification.name,
+            let params = notification.params.objectValue
         else { return nil }
-        return extractID(from: ["id": params["requestId"] as Any])
+        if let reason = params["reason"], reason != .null, reason.stringValue == nil {
+            return nil
+        }
+        switch params["requestId"] {
+        case .string(let id): return .string(id)
+        case .int(let id): return .number(id)
+        default: return nil
+        }
     }
 }
 

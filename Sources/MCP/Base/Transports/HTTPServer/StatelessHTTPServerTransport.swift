@@ -541,7 +541,8 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
             if let mismatch = Self.standardHeaderError(request, fields: fields) {
                 return .error(statusCode: 400, mismatch)
             }
-            if let cancellation = cancellation(payload, request: request) {
+            // Validate the received payload before any normalization can change its numbers.
+            if let cancellation = cancellation(body, request: request) {
                 incomingContinuation.yield(cancellation)
             } else {
                 logger.debug("notifications/cancelled matches no request in flight; ignored")
@@ -808,7 +809,7 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
     /// is cancelled is forgotten and its HTTP response ends.
     private func cancellation(_ body: Data, request: HTTPRequest) -> Data? {
         guard let authorization = request.value(forHeader: HTTPHeaderName.authorization),
-            let requestID = JSONRPCMessageFields.cancelledRequestID(in: body)
+            let requestID = JSONRPCMessageKind.cancelledRequestID(in: body)
         else { return nil }
         let matches = exchanges.filter {
             $0.value.clientID == requestID
@@ -963,16 +964,6 @@ enum JSONRPCMessageFields {
         case .number(let number): json["id"] = number
         }
         return try? JSONSerialization.data(withJSONObject: json, options: [.withoutEscapingSlashes])
-    }
-
-    /// `params.requestId` of a `notifications/cancelled` message, if it is a
-    /// string or an integer.
-    static func cancelledRequestID(in data: Data) -> ID? {
-        struct Cancelled: Decodable {
-            struct Params: Decodable { let requestId: ID? }
-            let params: Params?
-        }
-        return (try? JSONDecoder().decode(Cancelled.self, from: data))?.params?.requestId
     }
 
     /// The message with `_meta["io.modelcontextprotocol/subscriptionId"]` of

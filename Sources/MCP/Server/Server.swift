@@ -1093,8 +1093,8 @@ public actor Server {
                         for case .response(let response) in batch.items {
                             await handleResponse(response)
                         }
-                        for case .invalidResponse(let id?, _) in batch.items {
-                            failPendingRequest(answeredBy: id)
+                        for case .invalidResponse(let id, let invalidVersion) in batch.items {
+                            handleInvalidResponse(answering: id, invalidVersion: invalidVersion)
                         }
                         // Dispatch empty and error-only batches synchronously into the bounded
                         // error-reply queue; run batches with requests in a tracked task off
@@ -2860,7 +2860,7 @@ public actor Server {
         case .unreadableNotification:
             break
         case .invalidResponse(let id, let invalidVersion):
-            if let id { failPendingRequest(answeredBy: id) }
+            handleInvalidResponse(answering: id, invalidVersion: invalidVersion)
             if invalidVersion {
                 enqueueErrorReply(
                     BatchReply.unattributedError(.invalidRequest("Invalid JSON-RPC message")),
@@ -3782,9 +3782,12 @@ public actor Server {
         return pendingRequests.removeValue(forKey: id)
     }
 
-    /// Fails the request `id` names, answered by a message that cannot be
-    /// read; it would otherwise never complete.
-    private func failPendingRequest(answeredBy id: ID) {
+    /// Records payload decoding failures without logging values supplied by the peer.
+    private func handleInvalidResponse(answering id: ID?, invalidVersion: Bool) {
+        if !invalidVersion {
+            logger?.error("Error decoding response")
+        }
+        guard let id else { return }
         removePendingResponse(id: id)?.pending.resume(
             throwing: MCPError.internalError("The client sent an invalid response"))
     }

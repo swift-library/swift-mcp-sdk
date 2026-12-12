@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 import Testing
 
 @testable import MCP
@@ -63,6 +64,19 @@ private let unreadableResponseMembers = [
     #""error":17"#,
 ]
 
+private let responsesWithUnreadableIDs = [
+    #"{"jsonrpc":"2.0","id":true,"error":17}"#,
+    #"{"jsonrpc":"2.0","id":1.5,"result":{}}"#,
+    #"{"jsonrpc":"2.0","id":9223372036854775808,"error":17}"#,
+]
+
+private let interleavedHTTPMessages = (unreadableResponseMembers + [#""result":{"n":1e400}"#]).map {
+    #"{"jsonrpc":"2.0","id":7,\#($0)}"#
+} + [
+    #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"n":9223372036854775808}}"#,
+    #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":17}}"#,
+]
+
 private let mixedBatch = """
     [{"jsonrpc":"2.0","id":"good","method":"ping"},
      {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"x","arguments":{"n":9223372036854775808}}},
@@ -99,7 +113,7 @@ struct RequestErrorCorrelationTests {
 
         @Test("Unreadable notifications and responses are silent on stdio", arguments: [false, true])
         func stdioSilentMessages(batched: Bool) async throws {
-            let inputs = [unreadableNotification] + unreadableResponseMembers.map {
+            let inputs = [unreadableNotification] + responsesWithUnreadableIDs + unreadableResponseMembers.map {
                 #"{"jsonrpc":"2.0","id":"server",\#($0)}"#
             }
             for input in inputs {
@@ -143,10 +157,11 @@ struct RequestErrorCorrelationTests {
         }
     }
 
-    @Test("HTTP response delivery preserves the in-flight request with the same ID",
-        arguments: unreadableResponseMembers + [#""result":{"n":1e400}"#], [false, true])
-    func httpUnreadableResponse(_ member: String, stateful: Bool) async throws {
+    @Test("HTTP delivery of an unreadable response or cancellation preserves the in-flight request",
+        arguments: interleavedHTTPMessages, [false, true])
+    func httpPreservesInFlightRequest(_ raw: String, stateful: Bool) async throws {
         try await withHTTPServer(stateful: stateful) { server, post in
+            let headers = httpHeaders.merging([HTTPHeaderName.authorization: "Bearer correlation-test"]) { _, new in new }
             let (entered, enteredContinuation) = AsyncStream<String?>.makeStream()
             let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
             defer {
@@ -160,8 +175,8 @@ struct RequestErrorCorrelationTests {
             }
             let original = Task {
                 await post(httpRequest(
-                    #"{"jsonrpc":"2.0","id":"same","method":"tools/call","params":{"name":"x"}}"#,
-                    path: "/original"))
+                    #"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"x"}}"#,
+                    path: "/original", headers: headers))
             }
             defer { original.cancel() }
 
@@ -171,7 +186,7 @@ struct RequestErrorCorrelationTests {
             }
             #expect(path == "/original")
             let delivery = try await withinDeadline {
-                await post(httpRequest(#"{"jsonrpc":"2.0","id":"same",\#(member)}"#, path: "/delivery"))
+                await post(httpRequest(raw, path: "/delivery", headers: headers))
             }
             #expect(delivery.statusCode == 202)
             #expect(delivery.bodyData == nil)
@@ -181,16 +196,45 @@ struct RequestErrorCorrelationTests {
             let messages = try await httpMessages(response)
             try #require(messages.count == 1)
             expectWire(messages[0], matches: [
-                "jsonrpc": "2.0", "id": "same",
+                "jsonrpc": "2.0", "id": 7,
                 "result": ["content": [["type": "text", "text": "ok"]]],
             ])
             #expect(messages[0].objectValue?["error"] == nil)
         }
     }
 
+    @Test("HTTP acknowledges responses whose IDs cannot be read", arguments: responsesWithUnreadableIDs, [false, true])
+    func httpResponseWithUnreadableID(_ raw: String, stateful: Bool) async throws {
+        try await withHTTPServer(stateful: stateful) { _, post in
+            let response = try await withinDeadline { await post(httpRequest(raw)) }
+            #expect(response.statusCode == 202)
+            #expect(response.bodyData == nil)
+        }
+    }
+
+    @Test("Unmatched unreadable responses are logged without peer values", arguments: [false, true])
+    func unreadableUnmatchedResponseDiagnostic(batched: Bool) async throws {
+        let logs = CapturingLogHandler(minimumLevel: .error)
+        let logger = Logger(label: "correlation-test") { _ in logs }
+        let (client, transport) = InMemoryTransport.makePair(logger: logger)
+        let peer = RawPeer(client)
+        let server = await makeServer()
+        try await server.start(transport: transport)
+        try await peer.start()
+        let raw = #"{"jsonrpc":"2.0","id":"private-id","error":"private-payload"}"#
+        try await peer.send(batched ? "[\(raw)]" : raw)
+        try await peer.sync("sentinel")
+        #expect(logs.messages == ["Error decoding response"])
+        #expect(logs.entries.first?.metadata.isEmpty == true)
+        await peer.stop()
+        await server.stop()
+    }
+
     @Test("HTTP answers a missing or invalid response version with 400", arguments: [
         #"{"id":"server","error":17}"#,
         #"{"jsonrpc":"1.0","id":"server","result":{}}"#,
+        #"{"id":true,"error":17}"#,
+        #"{"jsonrpc":"1.0","id":true,"error":17}"#,
     ], [false, true])
     func httpUnreadableVersion(_ raw: String, stateful: Bool) async throws {
         try await withHTTPServer(stateful: stateful) { _, post in
@@ -305,8 +349,8 @@ private func withinDeadline<T: Sendable>(_ operation: @escaping @Sendable () asy
     }
 #endif
 
-private func httpRequest(_ raw: String, path: String = "/mcp") -> HTTPRequest {
-    HTTPRequest(method: "POST", headers: httpHeaders, body: Data(raw.utf8), path: path)
+private func httpRequest(_ raw: String, path: String = "/mcp", headers: [String: String] = httpHeaders) -> HTTPRequest {
+    HTTPRequest(method: "POST", headers: headers, body: Data(raw.utf8), path: path)
 }
 
 private func withHTTPServer(
