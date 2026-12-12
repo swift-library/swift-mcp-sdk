@@ -160,6 +160,19 @@ struct RequestErrorCorrelationTests {
     @Test("HTTP delivery of an unreadable response or cancellation preserves the in-flight request",
         arguments: interleavedHTTPMessages, [false, true])
     func httpPreservesInFlightRequest(_ raw: String, stateful: Bool) async throws {
+        try await expectInFlightRequestCompletes(after: raw, stateful: stateful)
+    }
+
+    #if os(Linux)
+        @Test("Stateless HTTP ignores cancellation when normalization selects a different target")
+        func httpIgnoresDisagreeingCancellation() async throws {
+            // JSONDecoder reads the first params member and JSONSerialization keeps the last on Linux.
+            let raw = #"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7},"params":{"requestId":8}}"#
+            try await expectInFlightRequestCompletes(after: raw, stateful: false)
+        }
+    #endif
+
+    private func expectInFlightRequestCompletes(after raw: String, stateful: Bool) async throws {
         try await withHTTPServer(stateful: stateful) { server, post in
             let headers = httpHeaders.merging([HTTPHeaderName.authorization: "Bearer correlation-test"]) { _, new in new }
             let (entered, enteredContinuation) = AsyncStream<String?>.makeStream()
