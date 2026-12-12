@@ -3,6 +3,18 @@
 Release notes, newest first. Each release lists breaking changes, features, fixes, dependency
 changes and deprecations ([VERSIONING.md](VERSIONING.md#release-notes)).
 
+## 1.1.0
+
+### Features
+
+- Select `StatefulHTTPServerTransport(responseMode: .json)` to return a single JSON
+  response to each request while retaining the negotiated session and its authenticated
+  principal. This mode supports up to 128 simultaneous requests per session. It does
+  not offer SSE streams, event replay, server requests or outbound notifications.
+  Existing initializers continue to use SSE. See the [transport guide](docs/protocol.md).
+
+There are no breaking changes, fixes, dependency changes or deprecations in this release.
+
 ## 1.0.0
 
 The first release with the 1.x stability promise ([VERSIONING.md](VERSIONING.md)). It adds the
