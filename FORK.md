@@ -20,9 +20,10 @@ The upstream license and notices remain in [LICENSE](LICENSE).
   request must not cause another reply. HTTP initialization validates the
   request before exposing a session.
 - Stateful Streamable HTTP supports single JSON responses as well as the default
-  SSE streams. Both modes bind the session to its original principal. Each JSON
-  reply belongs to one pending POST, even when a client reuses an ID after
-  cancellation. See the [protocol guide](docs/protocol.md).
+  SSE streams. Configure `sessionPrincipal:` with the verified caller's identity
+  to bind a session to that caller in either mode. Each JSON reply belongs to
+  one pending POST, even when a client reuses an ID after cancellation. See the
+  [protocol guide](docs/protocol.md).
 
 The upstream SDK handles protocol negotiation, experimental capabilities,
 POSIX framing and HTTP event streams. Host applications own tool authorization.

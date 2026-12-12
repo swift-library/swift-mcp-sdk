@@ -8,9 +8,10 @@ changes and deprecations ([VERSIONING.md](VERSIONING.md#release-notes)).
 ### Features
 
 - Select `StatefulHTTPServerTransport(responseMode: .json)` to return a single JSON
-  response to each request while retaining the negotiated session and its authenticated
-  principal. This mode supports up to 128 simultaneous requests per session. It does
-  not offer SSE streams, event replay, server requests or outbound notifications.
+  response to each request while retaining the negotiated session. Configure
+  `sessionPrincipal:` to bind the session to a verified caller. JSON mode supports
+  up to 128 simultaneous requests per session. It omits SSE streams, event replay,
+  server requests and outbound notifications.
   Existing initializers continue to use SSE. See the [transport guide](docs/protocol.md).
 
 There are no breaking changes, fixes, dependency changes or deprecations in this release.
