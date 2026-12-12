@@ -305,7 +305,7 @@ On a stateless connection the client:
 | `ttlMs`, `cacheScope` | only when the handler sets them | filled for cacheable methods |
 | Methods of undeclared capabilities | served when a handler exists | -32601 |
 | Log notifications | every `log` call | only at or above the request's `_meta` level |
-| HTTP sessions, GET stream, `Last-Event-ID` | yes (`StatefulHTTPServerTransport`) | no |
+| HTTP sessions, GET stream, `Last-Event-ID` | `StatefulHTTPServerTransport` supports sessions in both modes. GET and replay require SSE. | no |
 | `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*` headers | no | required (-32020 when wrong) |
 | HTTP status of JSON-RPC errors | 200; 400 for -32022 | 404 for -32601; 400 for -32600, -32602, -32020, -32021, -32022; else 200 |
 | Error codes -32020, -32021, -32022 | -32022 only, for an unsupported `MCP-Protocol-Version` header | yes |
