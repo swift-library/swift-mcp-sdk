@@ -541,8 +541,7 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
             if let mismatch = Self.standardHeaderError(request, fields: fields) {
                 return .error(statusCode: 400, mismatch)
             }
-            // Validate the received payload before any normalization can change its numbers.
-            if let cancellation = cancellation(body, request: request) {
+            if let cancellation = cancellation(body, normalizedPayload: payload, request: request) {
                 incomingContinuation.yield(cancellation)
             } else {
                 logger.debug("notifications/cancelled matches no request in flight; ignored")
@@ -807,9 +806,11 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
     /// same `Authorization` header; without one there is no way to tell
     /// clients apart, and the notification is not honored. A request that
     /// is cancelled is forgotten and its HTTP response ends.
-    private func cancellation(_ body: Data, request: HTTPRequest) -> Data? {
+    private func cancellation(_ body: Data, normalizedPayload: Data, request: HTTPRequest) -> Data? {
+        // Normalization can resolve duplicate members differently or change numbers.
         guard let authorization = request.value(forHeader: HTTPHeaderName.authorization),
-            let requestID = JSONRPCMessageKind.cancelledRequestID(in: body)
+            let requestID = JSONRPCMessageKind.cancelledRequestID(in: body),
+            body == normalizedPayload || JSONRPCMessageKind.cancelledRequestID(in: normalizedPayload) == requestID
         else { return nil }
         let matches = exchanges.filter {
             $0.value.clientID == requestID
