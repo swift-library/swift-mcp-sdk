@@ -475,11 +475,12 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
                     normalized = try? JSONSerialization.data(
                         withJSONObject: json, options: [.withoutEscapingSlashes])
                 }
-                messageKind = normalized.flatMap(JSONRPCMessageKind.init(data:))
+                messageKind = JSONRPCMessageKind(data: normalized ?? body)
             }
         }
 
-        var requestID: ID?
+        let unclassified = messageKind == nil ? body.map(JSONRPCMessageKind.unclassifiedMessage(in:)) : nil
+        var requestID = unclassified?.id
         if let messageKind {
             switch messageKind {
             case .request(let id, _): requestID = id
@@ -511,11 +512,13 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
         guard let body, !body.isEmpty else {
             return .error(statusCode: 400, .parseError("Empty request body"))
         }
-        guard let normalized, let messageKind else {
-            return .error(statusCode: 400, JSONRPCMessageKind.classificationError(for: body))
+        guard let messageKind else {
+            let failure = unclassified ?? JSONRPCMessageKind.unclassifiedMessage(in: body)
+            return .error(statusCode: 400, failure.error, id: failure.id)
         }
+        let payload = normalized ?? body
         // Decode the request headers only after validators accept the request.
-        let fields = scannedFields ?? JSONRPCMessageFields.requestFields(in: normalized)
+        let fields = scannedFields ?? JSONRPCMessageFields.requestFields(in: payload)
 
         switch messageKind {
         case .invalid(_, _, let reason):
@@ -538,7 +541,7 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
             if let mismatch = Self.standardHeaderError(request, fields: fields) {
                 return .error(statusCode: 400, mismatch)
             }
-            if let cancellation = cancellation(normalized, request: request) {
+            if let cancellation = cancellation(payload, request: request) {
                 incomingContinuation.yield(cancellation)
             } else {
                 logger.debug("notifications/cancelled matches no request in flight; ignored")
@@ -550,7 +553,7 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
                 return .error(statusCode: 400, mismatch)
             }
             // Forwarded as received unless the headers were checked against it.
-            incomingContinuation.yield(Self.usesStandardHeaders(request) ? normalized : body)
+            incomingContinuation.yield(Self.usesStandardHeaders(request) ? payload : body)
             return .accepted()
 
         case .request(_, let method):
@@ -563,6 +566,13 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
             if let mismatch = Self.versionHeaderError(request, metaVersion: fields.metaProtocolVersion) {
                 return .error(statusCode: 400, mismatch, id: requestID)
             }
+            // Foundation normalization can fail on numbers the JSON envelope
+            // can still classify, or change the values the server would decode.
+            if scannedIDRange == nil, case .request? = JSONRPCMessageKind(data: body),
+                (try? JSONDecoder().decode(AnyRequest.self, from: body)) == nil
+            {
+                return .error(statusCode: 400, .invalidParams("Invalid params field"), id: requestID)
+            }
             let isSubscriptionStream = method == OpenSubscriptionStream.name
             if isSubscriptionStream,
                 !(request.value(forHeader: HTTPHeaderName.accept) ?? "").contains(ContentType.sse)
@@ -573,7 +583,7 @@ public actor StatelessHTTPServerTransport: HTTPServerTransport {
                     id: requestID)
             }
             return await handleJSONRPCRequest(
-                normalized,
+                payload,
                 clientID: requestID,
                 idValueRange: scannedIDRange,
                 isSubscriptionStream: isSubscriptionStream,

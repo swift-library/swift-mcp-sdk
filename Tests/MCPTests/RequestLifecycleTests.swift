@@ -1500,7 +1500,7 @@ private let invalidStreamMessages: [(String, Int, Value)] = [
     (#"{"not_a_valid_request":true}"#, -32600, .null),
     (#"{"jsonrpc":"2.0","id":7}"#, -32600, 7),
     // A request whose `params` hold a number no `Value` holds keeps its `id`.
-    (#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":1e400}}"#, -32600, 7),
+    (#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{"x":1e400}}"#, -32602, 7),
     // A response's `id` names a request of the server, not one of the peer.
     (#"{"id":5,"result":{}}"#, -32600, .null),
     (#"{"jsonrpc":"1.0","id":5,"error":{"code":-32603,"message":"failed"}}"#, -32600, .null),
