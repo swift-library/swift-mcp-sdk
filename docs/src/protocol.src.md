@@ -275,16 +275,19 @@ JSON mode drops outgoing notifications, including progress and list changes.
 Server-initiated requests such as sampling and elicitation fail with
 `MCPError.invalidRequest`. Advertise only capabilities the session can deliver.
 
-Up to 128 JSON requests per transport can await replies at once. Another
-request gets 429, and reusing a pending request's ID gets 400. The server sees
+A transport tracks up to 128 outstanding JSON request IDs. At capacity, a new
+ID gets 429. Reusing an ID with a waiting POST gets 400. The server sees
 a unique internal ID in `context.requestID`. The original `context.httpRequest`
 and the reply carry the client's ID. A late reply cannot answer a new POST
 that reused the ID.
 
 Set deadlines in your HTTP adapter and cancel the task awaiting `handleRequest(_:)`
 on timeout or disconnection. In JSON mode that releases the waiter with 503.
-The MCP handler can still finish. A matching `notifications/cancelled` reaches
-the server with the internal ID and ends the original POST with an empty 202.
+The MCP handler can still finish. Only the routing IDs remain, counting toward
+the limit until a reply, explicit cancellation, ID reuse or session shutdown.
+A matching `notifications/cancelled` reaches the server with the internal ID
+even after disconnection. If the POST is still waiting, it receives an empty 202.
+Accepting a new request with the same ID replaces an abandoned request's routing.
 If the initial JSON POST ends without a session ID, stop that session's
 `Server` and discard the transport.
 

@@ -195,8 +195,8 @@ operations throw `MCPError.requestFinished` (or `CancellationError` if cancelled
 methods (`Server.notify`, `Server.log`, `Server.requestElicitation`, `Server.requestSampling`,
 `Server.listRoots`) never attach to a request.
 
-Under `StatelessHTTPServerTransport`, `requestID` is the internal routing ID assigned by the
-transport (`mcp-http-<uuid>`), not the client's raw JSON-RPC ID.
+`StatelessHTTPServerTransport` and the JSON mode of `StatefulHTTPServerTransport` assign
+an internal `requestID` for routing. The response restores the client's original JSON-RPC ID.
 
 ## Transports
 
@@ -270,10 +270,11 @@ The stateful transport chooses a response mode for the session. In `.json` mode 
 each pending POST to a fresh internal id, retains the original HTTP request for the handler
 and restores the client id on the reply. A late reply cannot reach a new exchange that uses
 the same client id. A client cancellation maps to its current exchange and ends that POST
-with 202. Cancelling the HTTP adapter's waiting task releases its exchange with 503 while
-the server can finish the work. The transport admits up to 128 outstanding requests in a
-session and returns 429 at capacity. A JSON session has no downstream stream for server
-requests, notifications or replay.
+with 202. Cancelling the adapter's waiting task releases the waiter and HTTP request with
+503 while the handler can finish. The routing IDs remain available for explicit cancellation
+until a reply, cancellation, reuse of the client id or session shutdown. These IDs count
+toward the session limit of 128 outstanding requests. A new id at capacity receives 429.
+A JSON session has no downstream stream for server requests, notifications or replay.
 
 Route requests with `HTTPRequest.statelessProtocolVersion`: a non-`nil` value is a
 `MCP-Protocol-Version` header that names a revision outside `Version.handshake`. The -32022 answer
