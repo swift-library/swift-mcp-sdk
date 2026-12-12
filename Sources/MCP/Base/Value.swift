@@ -120,9 +120,9 @@ extension Value: Codable {
     /// and an array, in this order.
     ///
     /// A string is always ``Value/string(_:)``, as written, including `data:`
-    /// URLs. A number is an `Int` when it is a whole number in `Int`'s range,
-    /// else a `Double`, so a very large or very precise number can change value,
-    /// not only spelling.
+    /// URLs. Whole numbers must fit in `Int`. A floating-point fallback that
+    /// rounds to a whole number is rejected because the original integer may
+    /// already have lost precision. Fractions use `Double`.
     ///
     /// - Parameter decoder: The decoder to read data from.
     /// - Throws: `DecodingError.dataCorrupted` if the decoded value does not
@@ -137,6 +137,12 @@ extension Value: Codable {
         } else if let value = try? container.decode(Int.self) {
             self = .int(value)
         } else if let value = try? container.decode(Double.self) {
+            // An integral fallback may already have rounded an out-of-range
+            // JSON integer, so its original identity cannot be recovered.
+            guard value.isFinite, value.rounded() != value else {
+                throw DecodingError.dataCorruptedError(
+                    in: container, debugDescription: "JSON integer is outside the supported Int range")
+            }
             self = .double(value)
         } else if let value = try? container.decode(String.self) {
             self = .string(value)
@@ -161,7 +167,18 @@ extension Value: Codable {
         case .int(let value):
             try container.encode(value)
         case .double(let value):
-            try container.encode(value)
+            if let integer = Int(exactly: value) {
+                try container.encode(integer)
+            } else {
+                guard value.isFinite, value.rounded() != value else {
+                    throw EncodingError.invalidValue(
+                        value,
+                        .init(
+                            codingPath: encoder.codingPath,
+                            debugDescription: "JSON integer is outside the supported Int range"))
+                }
+                try container.encode(value)
+            }
         case .string(let value):
             try container.encode(value)
         case .array(let value):
