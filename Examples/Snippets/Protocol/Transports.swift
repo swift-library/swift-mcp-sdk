@@ -68,6 +68,15 @@ func connectOverHTTP(endpoint: URL) async throws -> Client {
     return server
 }
 
+/// Starts one handshake session for an adapter that serves JSON replies.
+func startJSONSession(server: Server) async throws -> StatefulHTTPServerTransport {
+    // snippet: transport-stateful-json
+    let transport = StatefulHTTPServerTransport(responseMode: .json)
+    try await server.start(transport: transport)
+    // endsnippet
+    return transport
+}
+
 // snippet: transport-stateful-sessions
 /// One `Server` and one `StatefulHTTPServerTransport` per `Mcp-Session-Id`.
 /// A sketch: it has no session limit and no idle reaper, and starts a server
@@ -97,9 +106,8 @@ actor SessionRouter {
             return .error(statusCode: 500, .internalError("\(error)"))
         }
         let response = await transport.handleRequest(request)
-        // A refused `initialize` (an admission check threw) carries the header
-        // too: the transport refuses later requests with its ID, and the entry
-        // stays until the session is deleted.
+        // SSE headers precede the admission check's result. If it refuses
+        // initialization, the transport rejects later requests with this ID.
         if let id = response.headers[HTTPHeaderName.sessionID] {
             sessions[id] = (server, transport)
         } else {

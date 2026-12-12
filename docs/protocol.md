@@ -365,15 +365,43 @@ To add headers to every request (an API key, a user agent), pass `requestModifie
 
 ### Stateful HTTP server
 
-`StatefulHTTPServerTransport` serves one handshake session. It assigns the session ID when it answers `initialize` and validates it on every later request.
+`StatefulHTTPServerTransport` serves one handshake session. It streams replies
+over SSE by default. For a server that only needs to answer client requests,
+choose JSON when you start the session.
 
-| Method | Behavior |
-|---|---|
-| POST `initialize` | Creates the session; the response is an SSE stream with an `Mcp-Session-Id` header. A second `initialize` gets 400. |
-| POST request | SSE stream that carries related notifications and requests, then the response. |
-| POST notification or response | 202 Accepted. |
-| GET | The standalone SSE stream for messages not tied to a request. One per session (409 for a second). With `Last-Event-ID` it replays stored events of that stream. |
-| DELETE | Ends the session; later validated requests with a session ID get 404, and those without one get 400. |
+```swift
+let transport = StatefulHTTPServerTransport(responseMode: .json)
+try await server.start(transport: transport)
+```
+
+Both modes use the same handshake and validators. Clients must offer both
+`application/json` and `text/event-stream` in the POST `Accept` header.
+Send the `Mcp-Session-Id` from `initialize` on every later request.
+
+| Method | `.sse` (default) | `.json` |
+|---|---|---|
+| POST `initialize` | The stream headers carry the session ID before the server answers. A refusal invalidates the ID. | Only a successful result carries the session ID. |
+| POST request | The stream carries related notifications and requests, then the response. | One `application/json` object with the result or JSON-RPC error. |
+| POST notification or client response | Empty 202 Accepted. | Empty 202 Accepted. |
+| GET | One standalone SSE stream per session (409 for a second). `Last-Event-ID` resumes a stream. | 405 with `Allow: POST, DELETE` after validation. |
+| DELETE | Ends the session and closes streams. | Ends the session and releases pending POSTs with 503. |
+
+JSON mode drops outgoing notifications, including progress and list changes.
+Server-initiated requests such as sampling and elicitation fail with
+`MCPError.invalidRequest`. Advertise only capabilities the session can deliver.
+
+Up to 128 JSON requests per transport can await replies at once. Another
+request gets 429, and reusing a pending request's ID gets 400. The server sees
+a unique internal ID in `context.requestID`. The original `context.httpRequest`
+and the reply carry the client's ID. A late reply cannot answer a new POST
+that reused the ID.
+
+Set deadlines in your HTTP adapter and cancel the task awaiting `handleRequest(_:)`
+on timeout or disconnection. In JSON mode that releases the waiter with 503.
+The MCP handler can still finish. A matching `notifications/cancelled` reaches
+the server with the internal ID and ends the original POST with an empty 202.
+If the initial JSON POST ends without a session ID, stop that session's
+`Server` and discard the transport.
 
 Requests whose `MCP-Protocol-Version` is a stateless revision get 400 with -32022 and `data.supported` set to the handshake revisions, so a client in `.automatic` mode falls back to `initialize`.
 
@@ -389,7 +417,7 @@ and -32022 errors advertise that filtered set. Without preparation, it serves `V
 After `disconnect()` or DELETE, validators and responders still run first, so a caller they
 reject can't tell a stopped transport from a live one; see the 400 and 404 rows below.
 
-The default validators, `StatefulHTTPServerTransport.defaultValidators`, are `OriginValidator.localhost()`, `AcceptHeaderValidator(mode: .requiresEventStream)`, `ContentTypeValidator()`, `ProtocolVersionValidator()`, `SessionValidator()`. Pass `validators:` to replace them, for example to add authentication or allow other hosts. The transport runs them in order, and the first that returns a response ends the request. A validator may suspend (`validate` is `async`), but the built-in ones other than `BearerTokenValidator` run without suspending, so with them each request is handled without other requests in between. While a validator suspends, the transport handles other requests: it validates a request again when its session is created, or dropped by a refused `initialize`, meanwhile, and answers a request whose session ended meanwhile as one on a terminated session. A `notifications/cancelled` whose validators finish before those of the request it cancels is ignored. `sessionIDGenerator:` replaces the UUID generator; IDs must be visible ASCII (0x21-0x7E) or the transport answers 500. `retryInterval:` sets the SSE `retry:` field of the priming event; priming events are sent at 2025-03-26 through 2025-11-25. `sessionPrincipal:` binds the session to the principal of its `initialize` request ([Session hijacking](#session-hijacking)).
+The default validators, `StatefulHTTPServerTransport.defaultValidators`, are `OriginValidator.localhost()`, `AcceptHeaderValidator(mode: .requiresEventStream)`, `ContentTypeValidator()`, `ProtocolVersionValidator()`, `SessionValidator()`. Pass `validators:` to replace them, for example to add authentication or allow other hosts. The transport runs them in order, and the first that returns a response ends the request. All built-in validators except `BearerTokenValidator` run without suspending. While a validator suspends, the transport handles other requests. It validates the request again if the session changed and treats a session that ended during validation as terminated. A `notifications/cancelled` whose validators finish before those of the request it cancels is ignored. `sessionIDGenerator:` replaces the UUID generator. IDs must be visible ASCII (0x21-0x7E) or the transport answers 500. `retryInterval:` sets the SSE `retry:` field of the priming event at 2025-03-26 through 2025-11-25. `sessionPrincipal:` binds the session to the principal of its `initialize` request ([Session hijacking](#session-hijacking)).
 
 Header validation errors take precedence over malformed POST bodies. On unsupported HTTP methods, validator responses with status 2xx, 304, 400 with an authentication challenge, 401, 403, 405, 421, 500 or 503 take precedence over a transport-generated 405. Validator responses do not include `Mcp-Session-Id`; transport-owned errors include it only if the request already carried the matching ID. A successful `initialize` still returns the newly assigned ID. On a session bound with `sessionPrincipal:`, the ID is echoed only once the request's principal has been checked.
 
@@ -424,9 +452,8 @@ actor SessionRouter {
             return .error(statusCode: 500, .internalError("\(error)"))
         }
         let response = await transport.handleRequest(request)
-        // A refused `initialize` (an admission check threw) carries the header
-        // too: the transport refuses later requests with its ID, and the entry
-        // stays until the session is deleted.
+        // SSE headers precede the admission check's result. If it refuses
+        // initialization, the transport rejects later requests with this ID.
         if let id = response.headers[HTTPHeaderName.sessionID] {
             sessions[id] = (server, transport)
         } else {
@@ -437,7 +464,7 @@ actor SessionRouter {
 }
 ```
 
-The transport stores the messages it sends for replay, up to `eventStoreCapacity` events (default 1000) and `eventStoreByteCapacity` bytes (default 16 MiB) per session; when the store is full the oldest event is dropped, but the newest is always kept. Priming events are not stored. A resumption finds its stream from the `Last-Event-ID` (`<stream>_<counter>`), so a quiet stream stays resumable while other streams fill the store. It gets HTTP 400 "Invalid Last-Event-ID" only when the ID is unknown or an event of that stream after it was dropped. All events are dropped when the session ends. End idle sessions in your router (the example server and the conformance fixture do this on a timer).
+In SSE mode the transport stores messages for replay, up to `eventStoreCapacity` events (default 1000) and `eventStoreByteCapacity` bytes (default 16 MiB) per session. When the store is full the oldest event is dropped, but the newest is always kept. Priming events are not stored. A resumption finds its stream from the `Last-Event-ID` (`<stream>_<counter>`), so a quiet stream stays resumable while other streams fill the store. It gets HTTP 400 "Invalid Last-Event-ID" only when the ID is unknown or an event of that stream after it was dropped. All events are dropped when the session ends. End idle sessions in your router (the example server and the conformance fixture do this on a timer).
 
 Validation errors:
 
@@ -1199,7 +1226,7 @@ Details:
 
 - In a multi round-trip exchange, `cancelRequest` with the first request id cancels the current round.
 - Over stateless HTTP the transport cancels a handler only after its reply has become an SSE stream, which happens when the handler sends a notification for the request and the client accepts SSE. A reply still pending as a JSON body is not cancelled when the client goes away; the handler runs to completion and the response is discarded.
-- The server withdraws its own requests to the client (sampling, elicitation, roots) when the task that awaits them is cancelled: it sends `notifications/cancelled` on the route of the request. After the client cancelled the request whose handler awaits them, the HTTP server transports have closed that route: `StatefulHTTPServerTransport` sends the notification on the session's GET stream, or stores it for replay when none is open, and `StatelessHTTPServerTransport` doesn't send it. These requests exist only on handshake connections.
+- The server withdraws its own requests to the client (sampling, elicitation, roots) when the task that awaits them is cancelled. It sends `notifications/cancelled` on the route of the request. If the client already cancelled the parent request, that route has closed. In SSE mode, `StatefulHTTPServerTransport` uses the session's GET stream or stores the notification for replay. `StatelessHTTPServerTransport` drops it. These requests exist only on handshake connections.
 - `RequestHandle.value` throws `CancellationError` after a cancellation; `MCPError` is not used.
 
 ### Ping
@@ -1238,7 +1265,7 @@ _ = try await client.callTool(
     name: "build", meta: Metadata(progressToken: .random))
 ```
 
-The era does not change progress. At 2026-07-28 the token travels in `_meta` next to the protocol keys; the client keeps it when it adds them. Over `StatefulHTTPServerTransport` the notifications go to the request's SSE stream. Over `StatelessHTTPServerTransport` they turn the reply into an SSE stream when the request's `Accept` includes `text/event-stream`; otherwise they are dropped.
+At 2026-07-28 the token travels in `_meta` next to the protocol keys. The client keeps it when it adds them. `StatefulHTTPServerTransport` sends progress on the request's SSE stream and drops it in JSON mode. `StatelessHTTPServerTransport` turns the reply into an SSE stream when the request's `Accept` includes `text/event-stream` and drops progress otherwise.
 
 ### Error codes
 

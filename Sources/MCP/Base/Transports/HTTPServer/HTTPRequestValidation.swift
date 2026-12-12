@@ -116,8 +116,9 @@ public struct HTTPValidationContext: Sendable {
 
 /// Validates the `Accept` header based on the HTTP method and transport response mode.
 ///
-/// - Stateful (SSE) mode: POST requests must accept both `application/json` and `text/event-stream`
-/// - Stateless (JSON) mode: POST requests only need to accept `application/json`
+/// - Both stateful response modes require POST requests to accept `application/json`
+///   and `text/event-stream` by default.
+/// - The stateless default requires only `application/json` for POST requests.
 /// - GET requests always require `text/event-stream`
 public struct AcceptHeaderValidator: HTTPRequestValidator {
     /// The response mode determines which content types are required.
