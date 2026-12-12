@@ -134,8 +134,8 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
 
     private struct JSONExchange {
         let clientID: ID
-        let request: HTTPRequest
-        let reply: AsyncStream<HTTPResponse>.Continuation
+        /// After the POST closes, only the IDs are needed to route a later cancellation.
+        var waiter: (request: HTTPRequest, reply: AsyncStream<HTTPResponse>.Continuation)?
     }
 
     /// Each POST gets a fresh server-facing ID, even when the client reuses
@@ -372,9 +372,10 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
     ///
     /// Validation and session binding follow
     /// ``init(sessionIDGenerator:validators:keepAliveInterval:retryInterval:eventStoreCapacity:eventStoreByteCapacity:sessionPrincipal:logger:)``.
-    /// In JSON mode only a successful `initialize` returns a session ID. At most
-    /// 128 requests can await replies at once. Further requests get HTTP 429,
-    /// and a duplicate in-flight request ID gets HTTP 400.
+    /// In JSON mode only a successful `initialize` returns a session ID. The
+    /// transport tracks up to 128 request IDs, including those whose POSTs
+    /// have closed while the handler runs. At capacity a new ID gets HTTP 429.
+    /// Reusing an ID gets HTTP 400 while its POST is still waiting.
     ///
     /// - Parameters:
     ///   - responseMode: The response format for this session.
@@ -418,7 +419,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
     deinit {
         keepAliveTask?.cancel()
         for exchange in jsonExchanges.values {
-            exchange.reply.finish()
+            exchange.waiter?.reply.finish()
         }
         for continuation in requestSSEContinuations.values {
             continuation.finish()
@@ -577,8 +578,11 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
     ///
     /// In JSON mode the adapter sets the deadline and cancels the waiting task
     /// on timeout or disconnection. This releases the HTTP request with 503
-    /// and leaves the MCP handler running. A matching `notifications/cancelled`
-    /// instead reaches the server and ends the pending POST with an empty 202.
+    /// and leaves the MCP handler running. The session keeps the ID mapping
+    /// until a reply, explicit cancellation, reuse of the ID or termination.
+    /// A matching `notifications/cancelled` reaches the server even after the
+    /// POST closes. If the POST is still waiting, it gets an empty 202.
+    /// An abandoned `initialize` leaves no session or ID mapping.
     ///
     /// - Parameter request: The incoming HTTP request from the framework adapter.
     /// - Returns: The HTTP response to write back to the client.
@@ -803,7 +807,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
             method == CancelledNotification.name, let body,
             let clientID = JSONRPCMessageKind.cancelledRequestID(in: body)
         {
-            cancellationTarget = jsonExchanges.first { $0.value.clientID == clientID }?.key
+            cancellationTarget = jsonExchangeID(for: clientID)
         }
 
         let validated = await validate(request) {
@@ -990,16 +994,21 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
 
     // MARK: - JSON POST exchanges
 
+    private func jsonExchangeID(for clientID: ID) -> ID? {
+        jsonExchanges.first { $0.value.clientID == clientID }?.key
+    }
+
     private func handleJSONRequest(_ body: Data, clientID: ID, request: HTTPRequest) async -> HTTPResponse {
         guard started, !Task.isCancelled else {
             return .error(statusCode: 503, .connectionClosed, id: clientID)
         }
-        guard !jsonExchanges.values.contains(where: { $0.clientID == clientID }) else {
+        let previousID = jsonExchangeID(for: clientID)
+        if let previousID, jsonExchanges[previousID]?.waiter != nil {
             return .error(
                 statusCode: 400, .invalidRequest("Request ID already in progress"),
                 id: clientID, sessionID: echoedSessionID(for: request))
         }
-        guard jsonExchanges.count < Self.maximumJSONExchanges else {
+        guard previousID != nil || jsonExchanges.count < Self.maximumJSONExchanges else {
             return .error(
                 statusCode: 429, .invalidRequest("Too many pending requests"),
                 id: clientID, sessionID: echoedSessionID(for: request))
@@ -1012,16 +1021,23 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
                 id: clientID, sessionID: echoedSessionID(for: request))
         }
         let (replies, reply) = AsyncStream<HTTPResponse>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        jsonExchanges[internalID] = JSONExchange(clientID: clientID, request: request, reply: reply)
-        if case .terminated = incomingContinuation.yield(rewritten.data) {
-            reply.finish()
+        jsonExchanges[internalID] = JSONExchange(clientID: clientID, waiter: (request, reply))
+        guard case .enqueued = incomingContinuation.yield(rewritten.data) else {
+            jsonExchanges[internalID] = nil
+            return .error(statusCode: 503, .connectionClosed, id: clientID)
         }
+        // Only an admitted replacement supersedes the abandoned request.
+        if let previousID { jsonExchanges[previousID] = nil }
 
-        // A cancelled HTTP task stops waiting on the stream. Only an explicit
-        // notifications/cancelled from the peer cancels the MCP request.
         var iterator = replies.makeAsyncIterator()
         guard let response = await iterator.next(), !Task.isCancelled else {
-            jsonExchanges[internalID] = nil
+            // An abandoned initialize has no session. Its ID must not be
+            // addressable by a later session on this transport.
+            if initializeRequestID == clientID {
+                jsonExchanges[internalID] = nil
+            } else {
+                jsonExchanges[internalID]?.waiter = nil
+            }
             return .error(statusCode: 503, .connectionClosed, id: clientID)
         }
         return response
@@ -1044,17 +1060,19 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
     }
 
     private func routeJSONResponse(_ data: Data, internalID: ID) {
-        guard let exchange = jsonExchanges.removeValue(forKey: internalID) else { return }
-        defer { exchange.reply.finish() }
+        guard let exchange = jsonExchanges.removeValue(forKey: internalID),
+            let waiter = exchange.waiter
+        else { return }
+        defer { waiter.reply.finish() }
         guard let response = Self.replacingJSONID(in: data, with: exchange.clientID) else {
-            exchange.reply.yield(.error(
-                statusCode: 500, .internalError("Invalid JSON-RPC response"), id: exchange.clientID))
+            waiter.reply.yield(
+                .error(statusCode: 500, .internalError("Invalid JSON-RPC response"), id: exchange.clientID))
             return
         }
         var headers = [HTTPHeaderName.contentType: ContentType.json]
-        headers[HTTPHeaderName.sessionID] = echoedSessionID(for: exchange.request)
+        headers[HTTPHeaderName.sessionID] = echoedSessionID(for: waiter.request)
         let status = response.errorCode == MCPError.Code.unsupportedProtocolVersion.rawValue ? 400 : 200
-        exchange.reply.yield(.data(response.data, statusCode: status, headers: headers))
+        waiter.reply.yield(.data(response.data, statusCode: status, headers: headers))
     }
 
     private func cancelJSONRequest(_ body: Data, internalID: ID) {
@@ -1065,8 +1083,8 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
         guard let rewritten = try? MCPJSON.makeEncoder().encode(message) else { return }
         jsonExchanges[internalID] = nil
         incomingContinuation.yield(rewritten)
-        exchange.reply.yield(.accepted(headers: sessionHeaders()))
-        exchange.reply.finish()
+        exchange.waiter?.reply.yield(.accepted(headers: sessionHeaders()))
+        exchange.waiter?.reply.finish()
     }
 
     // MARK: - GET Handler
@@ -1697,16 +1715,16 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
 
     // MARK: - HTTP Context
 
-    /// Returns the HTTP request that carried the JSON-RPC request `id`, until
-    /// its response is routed, its stream closes or the session terminates.
+    /// Returns the HTTP request that carried the JSON-RPC request `id` while
+    /// its POST awaits a JSON reply or its response stream remains open.
     ///
     /// ``Server`` puts it in ``Server/HandlerContext/httpRequest``.
     ///
     /// - Parameter id: The request ID delivered by ``receive()``. In JSON mode
     ///   this is the internal ID, and the HTTP body retains the client's ID.
-    /// - Returns: The HTTP request, or `nil` when the request is no longer in flight.
+    /// - Returns: The HTTP request, or `nil` after the POST ends.
     public func httpRequest(for id: ID) async -> HTTPRequest? {
-        responseMode == .json ? jsonExchanges[id]?.request : httpRequestContexts[id]
+        responseMode == .json ? jsonExchanges[id]?.waiter?.request : httpRequestContexts[id]
     }
 
     /// Renamed to ``httpRequest(for:)``.
@@ -1752,7 +1770,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
         logger.info("Terminating session")
 
         for exchange in jsonExchanges.values {
-            exchange.reply.finish()
+            exchange.waiter?.reply.finish()
         }
         jsonExchanges.removeAll()
 
