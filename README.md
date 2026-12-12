@@ -2,6 +2,10 @@
 
 # MCP Swift SDK
 
+[Swift Library’s compatibility fork](FORK.md) tracks the
+[upstream Swift SDK](https://github.com/modelcontextprotocol/swift-sdk)
+and adds native Windows stdio and strict JSON integer handling.
+
 A Swift SDK for the [Model Context Protocol](https://modelcontextprotocol.io/docs/2026-07-28/getting-started/intro)
 (MCP): clients, servers and transports for building tools, prompts and
 resources that language-model applications can use.
@@ -45,17 +49,16 @@ is 100% for clients and servers at 2025-11-25 and 2026-07-28; see
 
 ## Installation
 
+Set `sdkRevision` to the full commit hash of the fork you intend to use.
+
 ```swift
 dependencies: [
-    .package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", .upToNextMajor(from: "1.0.0"))
+    .package(url: "https://github.com/swift-library/swift-mcp-sdk.git", revision: sdkRevision)
 ],
 targets: [
-    .target(name: "MyTarget", dependencies: [.product(name: "MCP", package: "swift-sdk")])
+    .target(name: "MyTarget", dependencies: [.product(name: "MCP", package: "swift-mcp-sdk")])
 ]
 ```
-
-> To test the `1.0.0` release candidate before the final `1.0.0` release, pin it explicitly (SwiftPM excludes prerelease tags from `.upToNextMajor`):
-> `.package(url: "https://github.com/modelcontextprotocol/swift-sdk.git", exact: "1.0.0-rc.1")`
 
 ## A server in 30 lines
 
