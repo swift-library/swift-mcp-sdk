@@ -656,7 +656,11 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
 
     /// The JSON-RPC id of a POST body, for echoing in error responses.
     private static func requestID(in body: Data?) -> ID? {
-        requestID(of: body.flatMap(JSONRPCMessageKind.classifyWithMetaProtocolVersion)?.kind)
+        guard let body else { return nil }
+        if let kind = JSONRPCMessageKind(data: body) {
+            return requestID(of: kind)
+        }
+        return JSONRPCMessageKind.unclassifiedMessage(in: body).id
     }
 
     private static func requestID(of kind: JSONRPCMessageKind?) -> ID? {
@@ -675,7 +679,8 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
         let body = request.body
         let classified = body.flatMap(JSONRPCMessageKind.classifyWithMetaProtocolVersion)
         let messageKind = classified?.kind
-        let requestID = Self.requestID(of: messageKind)
+        let unclassified = messageKind == nil ? body.map(JSONRPCMessageKind.unclassifiedMessage(in:)) : nil
+        let requestID = Self.requestID(of: messageKind) ?? unclassified?.id
 
         // Requests at 2026-07-28 and later carry no session; this transport
         // serves handshake revisions only, whether the stateless version is
@@ -735,8 +740,9 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
                 sessionID: echoedSessionID(for: request))
         }
         guard let messageKind else {
+            let failure = unclassified ?? JSONRPCMessageKind.unclassifiedMessage(in: body)
             return .error(
-                statusCode: 400, JSONRPCMessageKind.classificationError(for: body),
+                statusCode: 400, failure.error, id: failure.id,
                 sessionID: echoedSessionID(for: request))
         }
 
@@ -798,6 +804,15 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
                 .invalidRequest("Bad Request: Session already initialized"),
                 sessionID: unverifiedEchoedSessionID(for: request)
             )
+        }
+
+        // The server materializes type-erased params as well as decoding the typed initialize.
+        // Validate both before exposing a session ID in the response headers.
+        let decoder = JSONDecoder()
+        guard (try? decoder.decode(AnyRequest.self, from: body)) != nil,
+            (try? decoder.decode(Request<Initialize>.self, from: body)) != nil
+        else {
+            return .error(statusCode: 400, .invalidParams("Invalid params for initialize"), id: requestID)
         }
 
         // Generate session ID

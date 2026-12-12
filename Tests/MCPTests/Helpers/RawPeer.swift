@@ -2,15 +2,15 @@ import Foundation
 
 @testable import MCP
 
-/// A client end of an `InMemoryTransport` pair that sends raw JSON-RPC and
+/// A client transport that sends raw JSON-RPC and
 /// records every message it receives, for tests that need exact control of
 /// the wire.
 actor RawPeer {
-    private let transport: InMemoryTransport
+    private let transport: any Transport
     private var reader: Task<Void, Never>?
     private(set) var received: [Value] = []
 
-    init(_ transport: InMemoryTransport) {
+    init(_ transport: any Transport) {
         self.transport = transport
     }
 

@@ -694,18 +694,26 @@ package enum JSONRPCMessageKind: Decodable {
         return (decoded.kind, decoded.metaProtocolVersion)
     }
 
-    /// The error for data that could not be classified as a JSON-RPC message.
-    static func classificationError(for data: Data) -> MCPError {
+    /// The error and readable ID for data that could not be classified as a JSON-RPC message.
+    static func unclassifiedMessage(in data: Data) -> (error: MCPError, id: ID?) {
         // JSON-RPC 2.0 §5.1 reserves -32700 for invalid JSON. Scalars and arrays
         // are valid JSON, but are not single messages on the HTTP transport.
         // JSONDecoder, unlike JSONSerialization, reads a number out of range
         // such as `1e400` as valid JSON.
-        struct AnyJSON: Decodable { init(from decoder: Decoder) {} }
         do {
-            _ = try JSONDecoder().decode(AnyJSON.self, from: data)
-            return .invalidRequest("Invalid JSON-RPC message")
+            let envelope = try JSONDecoder().decode(EnvelopeID.self, from: data)
+            return (.invalidRequest("Invalid JSON-RPC message"), envelope.id)
         } catch {
-            return .parseError("Invalid JSON-RPC message")
+            return (.parseError("Invalid JSON-RPC message"), nil)
+        }
+    }
+
+    struct EnvelopeID: Decodable {
+        let id: ID?
+
+        init(from decoder: Decoder) {
+            let container = try? decoder.container(keyedBy: CodingKeys.self)
+            id = try? container?.decodeIfPresent(ID.self, forKey: .id)
         }
     }
 
@@ -762,12 +770,6 @@ package enum JSONRPCMessageKind: Decodable {
                 DecodingError.Context(
                     codingPath: container.codingPath, debugDescription: "Not a JSON-RPC message"))
         }
-    }
-
-    /// Whether this message is a JSON-RPC response (success or error).
-    var isResponse: Bool {
-        if case .response = self { return true }
-        return false
     }
 
     /// Whether this message is an `initialize` request.

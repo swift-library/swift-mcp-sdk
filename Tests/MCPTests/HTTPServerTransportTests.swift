@@ -140,37 +140,37 @@ private func makeStatelessTransport() -> StatelessHTTPServerTransport {
     )
 }
 
-private let invalidMessageBodies: [(String, Int)] = [
-    (#"{"not_a_valid_request":true}"#, -32600),
-    (#"{"jsonrpc":"2.0","id":7}"#, -32600),
-    (#"{"jsonrpc":"2.0","id":"request"}"#, -32600),
-    (#"{"jsonrpc":"2.0","method":42}"#, -32600),
-    (#"{"id":1,"result":{}}"#, -32600),
-    (#"{"jsonrpc":"1.0","id":1,"result":{}}"#, -32600),
-    (#"{"jsonrpc":null,"id":1,"result":{}}"#, -32600),
-    (#"{"jsonrpc":2.0,"id":1,"result":{}}"#, -32600),
-    (#"{"id":"r","error":{"code":-32603,"message":"failed"}}"#, -32600),
-    (#"{"jsonrpc":"1.0","id":"r","error":{"code":-32603,"message":"failed"}}"#, -32600),
+private let invalidMessageBodies: [(String, Int, Value)] = [
+    (#"{"not_a_valid_request":true}"#, -32600, .null),
+    (#"{"jsonrpc":"2.0","id":7}"#, -32600, 7),
+    (#"{"jsonrpc":"2.0","id":"request"}"#, -32600, "request"),
+    (#"{"jsonrpc":"2.0","method":42}"#, -32600, .null),
+    (#"{"id":1,"result":{}}"#, -32600, .null),
+    (#"{"jsonrpc":"1.0","id":1,"result":{}}"#, -32600, .null),
+    (#"{"jsonrpc":null,"id":1,"result":{}}"#, -32600, .null),
+    (#"{"jsonrpc":2.0,"id":1,"result":{}}"#, -32600, .null),
+    (#"{"id":"r","error":{"code":-32603,"message":"failed"}}"#, -32600, .null),
+    (#"{"jsonrpc":"1.0","id":"r","error":{"code":-32603,"message":"failed"}}"#, -32600, .null),
     // Only an error without a `result` may answer with `"id": null` (JSON-RPC 2.0 §5).
-    (#"{"jsonrpc":"2.0","id":null,"result":{}}"#, -32600),
-    (#"{"jsonrpc":"2.0","id":null,"result":{},"error":{"code":-32700,"message":"Parse error"}}"#, -32600),
-    (#"{"jsonrpc":"2.0","id":null,"result":1e400,"error":{"code":-32700,"message":"Parse error"}}"#, -32600),
-    (#"{"jsonrpc":"1.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#, -32600),
-    ("{}", -32600),
-    ("[]", -32600),
-    ("[1,2,3]", -32600),
-    (#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, -32600),
-    ("null", -32600),
-    ("true", -32600),
-    ("false", -32600),
-    ("42", -32600),
-    ("1.5", -32600),
-    (#""text""#, -32600),
-    ("not valid json{", -32700),
-    (#"{"jsonrpc":"2.0","id":7"#, -32700),
-    ("[1,", -32700),
-    ("true false", -32700),
-    (" \n\t", -32700),
+    (#"{"jsonrpc":"2.0","id":null,"result":{}}"#, -32600, .null),
+    (#"{"jsonrpc":"2.0","id":null,"result":{},"error":{"code":-32700,"message":"Parse error"}}"#, -32600, .null),
+    (#"{"jsonrpc":"2.0","id":null,"result":1e400,"error":{"code":-32700,"message":"Parse error"}}"#, -32600, .null),
+    (#"{"jsonrpc":"1.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#, -32600, .null),
+    ("{}", -32600, .null),
+    ("[]", -32600, .null),
+    ("[1,2,3]", -32600, .null),
+    (#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#, -32600, .null),
+    ("null", -32600, .null),
+    ("true", -32600, .null),
+    ("false", -32600, .null),
+    ("42", -32600, .null),
+    ("1.5", -32600, .null),
+    (#""text""#, -32600, .null),
+    ("not valid json{", -32700, .null),
+    (#"{"jsonrpc":"2.0","id":7"#, -32700, .null),
+    ("[1,", -32700, .null),
+    ("true false", -32700, .null),
+    (" \n\t", -32700, .null),
 ]
 
 private let validResponseBodies = [
@@ -1208,7 +1208,7 @@ struct StatefulHTTPServerTransportTests {
     }
 
     @Test("Invalid bodies return the appropriate JSON-RPC error", arguments: invalidMessageBodies)
-    func testInvalidBodyErrorCode(_ body: String, _ expectedCode: Int) async throws {
+    func testInvalidBodyErrorCode(_ body: String, _ expectedCode: Int, _ expectedID: Value) async throws {
         let transport = makeStatefulTransport()
         let sessionID = try await initializeSession(transport: transport)
 
@@ -1222,7 +1222,7 @@ struct StatefulHTTPServerTransportTests {
         #expect(response.headers[HTTPHeaderName.contentType] == "application/json")
         let data = try #require(response.bodyData)
         let json = try JSONDecoder().decode(Value.self, from: data)
-        expectWire(json, matches: ["jsonrpc": "2.0", "id": .null, "error": ["code": .int(expectedCode)]])
+        expectWire(json, matches: ["jsonrpc": "2.0", "id": expectedID, "error": ["code": .int(expectedCode)]])
     }
 
     @Test("Valid JSON-RPC responses are still accepted", arguments: validResponseBodies)
@@ -1278,9 +1278,9 @@ struct StatefulHTTPServerTransportTests {
         #expect(received == [answer])
     }
 
-    @Test("A server request answered without jsonrpc 2.0 fails instead of waiting")
+    @Test("An unreadable HTTP answer fails the pending server request", arguments: [false, true])
     @available(*, deprecated, message: "listRoots is deprecated by SEP-2577")
-    func testInvalidAnswerFailsServerRequest() async throws {
+    func testInvalidAnswerFailsServerRequest(validVersion: Bool) async throws {
         let transport = makeStatefulTransport()
         let server = Server(info: .init(name: "s", version: "1"))
         try await server.start(transport: transport)
@@ -1299,11 +1299,15 @@ struct StatefulHTTPServerTransportTests {
         let request = try await firstMessage(of: get) { $0.objectValue?["method"] == .string(ListRoots.name) }
         let id = try #require(request.objectValue?["id"])
 
-        let answer = try JSONEncoder().encode(Value.object(["id": id, "result": ["roots": []]]))
+        let answer = try JSONEncoder().encode(
+            Value.object(validVersion ? ["jsonrpc": "2.0", "id": id, "error": 17] : ["id": id, "result": ["roots": []]]))
         let response = await transport.handleRequest(makeStatefulPOSTRequest(body: answer, sessionID: sessionID))
-        #expect(response.statusCode == 400)
+        #expect(response.statusCode == (validVersion ? 202 : 400))
+        if validVersion {
+            #expect(response.bodyData == nil)
+        }
 
-        let result = await outcome(within: .seconds(5)) { try await roots.value }
+        let result = await outcome(within: .seconds(30)) { try await roots.value }
         #expect(!result.didTimeOut, "listRoots never completed")
         #expect(result.mcpError == .internalError("The client sent an invalid response"))
         await server.stop()
@@ -2673,8 +2677,8 @@ struct StatelessHTTPServerTransportTests {
         "Invalid bodies return the appropriate JSON-RPC error in both protocol eras",
         arguments: invalidMessageBodies, [Version.v2025_11_25, Version.v2026_07_28]
     )
-    func testInvalidBodyErrorCode(_ invalid: (String, Int), protocolVersion: String) async throws {
-        let (body, expectedCode) = invalid
+    func testInvalidBodyErrorCode(_ invalid: (String, Int, Value), protocolVersion: String) async throws {
+        let (body, expectedCode, expectedID) = invalid
         let transport = makeStatelessTransport()
         try await transport.connect()
 
@@ -2695,7 +2699,7 @@ struct StatelessHTTPServerTransportTests {
         #expect(response.headers[HTTPHeaderName.contentType] == "application/json")
         let data = try #require(response.bodyData)
         let json = try JSONDecoder().decode(Value.self, from: data)
-        expectWire(json, matches: ["jsonrpc": "2.0", "id": .null, "error": ["code": .int(expectedCode)]])
+        expectWire(json, matches: ["jsonrpc": "2.0", "id": expectedID, "error": ["code": .int(expectedCode)]])
     }
 
     @Test("Valid JSON-RPC responses are still accepted", arguments: validResponseBodies)

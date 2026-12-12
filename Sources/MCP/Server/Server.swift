@@ -1078,65 +1078,58 @@ public actor Server {
                 for try await data in stream {
                     if Task.isCancelled { break }  // Check cancellation inside loop
 
-                    do {
-                        // Dispatch by first non-whitespace byte: skip batch decoding for single JSON objects.
-                        // Include 0xEF so UTF-8 BOM-prefixed batch arrays still reach JSONDecoder.
-                        let firstByte = MCPJSON.firstNonWhitespaceByte(in: data)
-                        if (firstByte == 0x5B || firstByte == 0xEF),
-                            let batch = try? decoder.decode(Server.Batch.self, from: data)
-                        {
-                            // Recorded before the task, as for a single request,
-                            // so that a cancellation arriving first is kept.
-                            let admitted = admittingRequests(of: batch)
-                            // Answers to this server's requests (JSON-RPC 2.0
-                            // §6) resume their callers now, not after the
-                            // batch's requests are handled.
-                            for case .response(let response) in batch.items {
-                                await handleResponse(response)
-                            }
-                            for case .invalidResponse(let id?, _) in batch.items {
-                                failPendingRequest(answeredBy: id)
-                            }
-                            // Dispatch empty and error-only batches synchronously into the bounded
-                            // error-reply queue; run batches with requests in a tracked task off
-                            // the receive loop so handlers can await bridged input requests.
-                            dispatchIncomingBatch(admitted, generation: generation)
-                        } else if firstByte == 0x7B,
-                            let scanned = TopLevelJSONScanner.scan(data, inspectParams: true),
-                            scanned.jsonrpcIs2_0
-                        {
-                            if let method = scanned.method, let id = scanned.id,
-                                !scanned.hasResult, !scanned.hasError,
-                                let fast = Self.decodeFastRequest(
-                                    data, id: id, method: method, paramsMetaRange: scanned.paramsMetaRange,
-                                    decoder: decoder)
-                            {
-                                dispatchIncomingRequest(
-                                    fast.request, rawData: data,
-                                    paramsMaterialized: fast.paramsMaterialized,
-                                    generation: generation)
-                            } else if !scanned.hasID, scanned.method != nil,
-                                !scanned.hasResult, !scanned.hasError,
-                                let message = try? decoder.decode(AnyMessage.self, from: data)
-                            {
-                                dispatchIncomingNotification(message, generation: generation)
-                            } else if !scanned.hasMethod,
-                                scanned.hasResult != scanned.hasError,
-                                scanned.id != nil || (scanned.idIsNull && scanned.hasError),
-                                let response = try? decoder.decode(AnyResponse.self, from: data)
-                            {
-                                await handleResponse(response)
-                            } else {
-                                try await handleSlowPathMessage(data, decoder: decoder, generation: generation)
-                            }
-                        } else {
-                            try await handleSlowPathMessage(data, decoder: decoder, generation: generation)
+                    // Dispatch by first non-whitespace byte: skip batch decoding for single JSON objects.
+                    // Include 0xEF so UTF-8 BOM-prefixed batch arrays still reach JSONDecoder.
+                    let firstByte = MCPJSON.firstNonWhitespaceByte(in: data)
+                    if (firstByte == 0x5B || firstByte == 0xEF),
+                        let batch = try? decoder.decode(Server.Batch.self, from: data)
+                    {
+                        // Recorded before the task, as for a single request,
+                        // so that a cancellation arriving first is kept.
+                        let admitted = admittingRequests(of: batch)
+                        // Answers to this server's requests (JSON-RPC 2.0
+                        // §6) resume their callers now, not after the
+                        // batch's requests are handled.
+                        for case .response(let response) in batch.items {
+                            await handleResponse(response)
                         }
-                    } catch {
-                        // Unreadable messages are answered above; errors from
-                        // notification handling are only logged.
-                        logger?.error(
-                            "Error processing message", metadata: ["error": "\(error)"])
+                        for case .invalidResponse(let id?, _) in batch.items {
+                            failPendingRequest(answeredBy: id)
+                        }
+                        // Dispatch empty and error-only batches synchronously into the bounded
+                        // error-reply queue; run batches with requests in a tracked task off
+                        // the receive loop so handlers can await bridged input requests.
+                        dispatchIncomingBatch(admitted, generation: generation)
+                    } else if firstByte == 0x7B,
+                        let scanned = TopLevelJSONScanner.scan(data, inspectParams: true),
+                        scanned.jsonrpcIs2_0
+                    {
+                        if let method = scanned.method, let id = scanned.id,
+                            !scanned.hasResult, !scanned.hasError,
+                            let fast = Self.decodeFastRequest(
+                                data, id: id, method: method, paramsMetaRange: scanned.paramsMetaRange,
+                                decoder: decoder)
+                        {
+                            dispatchIncomingRequest(
+                                fast.request, rawData: data,
+                                paramsMaterialized: fast.paramsMaterialized,
+                                generation: generation)
+                        } else if !scanned.hasID, scanned.method != nil,
+                            !scanned.hasResult, !scanned.hasError,
+                            let message = try? decoder.decode(AnyMessage.self, from: data)
+                        {
+                            dispatchIncomingNotification(message, generation: generation)
+                        } else if !scanned.hasMethod,
+                            scanned.hasResult != scanned.hasError,
+                            scanned.id != nil || (scanned.idIsNull && scanned.hasError),
+                            let response = try? decoder.decode(AnyResponse.self, from: data)
+                        {
+                            await handleResponse(response)
+                        } else {
+                            await handleSlowPathMessage(data, decoder: decoder, generation: generation)
+                        }
+                    } else {
+                        await handleSlowPathMessage(data, decoder: decoder, generation: generation)
                     }
                 }
             } catch {
@@ -2850,57 +2843,36 @@ public actor Server {
     }
 
     /// Fallback dispatch path for messages that did not match the clean `TopLevelJSONScanner` fast path.
-    private func handleSlowPathMessage(_ data: Data, decoder: JSONDecoder, generation: Int) async throws {
-        if (try? decoder.decode(JSONRPCMessageKind.self, from: data))?.isResponse == true,
-            let response = try? decoder.decode(AnyResponse.self, from: data)
-        {
+    private func handleSlowPathMessage(_ data: Data, decoder: JSONDecoder, generation: Int) async {
+        guard let item = try? decoder.decode(Server.Batch.Item.self, from: data) else {
+            let (error, _) = JSONRPCMessageKind.unclassifiedMessage(in: data)
+            enqueueErrorReply(BatchReply.unattributedError(error), generation: generation)
+            return
+        }
+        switch item {
+        case .response(let response):
             await handleResponse(response)
-        } else if let request = try? decoder.decode(AnyRequest.self, from: data) {
+        case .request(let request):
             dispatchIncomingRequest(
                 request, rawData: data, paramsMaterialized: true, generation: generation)
-        } else if case .invalid(_, let id, let reason) = try? decoder.decode(
-            JSONRPCMessageKind.self, from: data)
-        {
-            // JSON-RPC 2.0 §5: a request whose `id` or
-            // `jsonrpc` is invalid gets -32600; it is not a
-            // notification.
-            if let id {
-                enqueueErrorReply(
-                    BatchReply.response(AnyMethod.response(id: id, error: .invalidRequest(reason))),
-                    generation: generation,
-                    requestID: id)
-            } else {
-                enqueueErrorReply(BatchReply.unattributedError(.invalidRequest(reason)), generation: generation)
-            }
-        } else if let message = try? decoder.decode(AnyMessage.self, from: data) {
+        case .notification(let message):
             dispatchIncomingNotification(message, generation: generation)
-        } else {
-            // JSON-RPC 2.0 §5.1: -32700 for invalid JSON, -32600
-            // for valid JSON that is not a message. Classified as
-            // a batch item is: with its `id` when it is a string
-            // or an integer, except for a response, whose `id`
-            // names a request of this server, not one of the
-            // peer, so it is answered with `"id": null` and fails
-            // that request, which would otherwise never complete.
-            guard let item = try? decoder.decode(Server.Batch.Item.self, from: data) else {
-                let error = JSONRPCMessageKind.classificationError(for: data)
-                logger?.warning("Invalid message", metadata: ["error": "\(error)"])
-                enqueueErrorReply(BatchReply.unattributedError(error), generation: generation)
-                return
+        case .unreadableNotification:
+            break
+        case .invalidResponse(let id, let invalidVersion):
+            if let id { failPendingRequest(answeredBy: id) }
+            if invalidVersion {
+                enqueueErrorReply(
+                    BatchReply.unattributedError(.invalidRequest("Invalid JSON-RPC message")),
+                    generation: generation)
             }
-            let error = MCPError.invalidRequest("Invalid JSON-RPC message")
-            logger?.warning("Invalid message", metadata: ["error": "\(error)"])
-            switch item {
-            case .invalid(let id?, _):
+        case .invalid(let id, let error):
+            if let id {
                 enqueueErrorReply(
                     BatchReply.response(AnyMethod.response(id: id, error: error)),
                     generation: generation,
                     requestID: id)
-            case .invalidResponse(let id, _):
-                if let id { failPendingRequest(answeredBy: id) }
-                enqueueErrorReply(BatchReply.unattributedError(error), generation: generation)
-            case .invalid(nil, _), .request, .notification, .response:
-                // A message read here was not read above.
+            } else {
                 enqueueErrorReply(BatchReply.unattributedError(error), generation: generation)
             }
         }
@@ -4157,11 +4129,10 @@ public actor Server {
             case notification(Message<AnyNotification>)
             /// An answer to a request this server sent; it gets no reply.
             case response(Response<AnyMethod>)
-            /// An answer to a request this server sent that cannot be read:
-            /// it fails the request its `id` names, and is answered with
-            /// -32600 and `"id": null`.
-            case invalidResponse(answering: ID?, reason: String)
-            case invalid(id: ID?, reason: String)
+            /// Fails the request it names. Only an invalid JSON-RPC version gets a reply.
+            case invalidResponse(answering: ID?, invalidVersion: Bool)
+            case unreadableNotification
+            case invalid(id: ID?, error: MCPError)
         }
 
         var items: [Item]
@@ -4343,16 +4314,14 @@ public actor Server {
                 // Handle notification in batch order (no response needed)
                 dispatchIncomingNotification(notification, generation: generation)
 
-            case .response:
-                // Handled by the receive loop.
+            case .response, .unreadableNotification, .invalidResponse(_, false):
                 continue
 
-            case .invalidResponse(_, let reason):
+            case .invalidResponse(_, true):
                 // The request it answers was failed by the receive loop.
-                repliesByIndex[index] = .unattributedError(.invalidRequest(reason))
+                repliesByIndex[index] = .unattributedError(.invalidRequest(InvalidRequestReason.jsonrpc))
 
-            case .invalid(let id, let reason):
-                let error = MCPError.invalidRequest(reason)
+            case .invalid(let id, let error):
                 if let id {
                     repliesByIndex[index] = .response(AnyMethod.response(id: id, error: error))
                 } else {
@@ -4805,9 +4774,7 @@ public actor Server {
                     }
                 }
 
-                // Lazily decode `AnyRequest` from `rawData` only when a check or built-in handler
-                // needs `request.params` as a `Value` tree. Fail closed if decoding fails so
-                // header and task validation gates can never see a placeholder `.null` params.
+                // Materialize params after admission, using any values already decoded on receipt.
                 var materializedRequest: Request<AnyMethod>? = paramsMaterialized ? request : nil
                 func resolveRequest() throws -> Request<AnyMethod> {
                     if let materializedRequest { return materializedRequest }
@@ -4819,7 +4786,7 @@ public actor Server {
                         materializedRequest = decoded
                         return decoded
                     } catch {
-                        throw MCPError.invalidRequest("Invalid JSON-RPC message")
+                        throw MCPError.invalidParams("Invalid params field")
                     }
                 }
 
@@ -4847,8 +4814,9 @@ public actor Server {
                     }
                 }
 
-                // Fast path: decode `Request<M>` directly from raw JSON and encode `Response<M>`
-                // directly to JSON bytes without intermediate `Value` materialization.
+                // A typed handler may ignore some params fields. Check that the whole payload
+                // is readable before invoking it, while still encoding its response directly.
+                let resolved = try resolveRequest()
                 if canEncodeDirectly {
                     return try await handler.callEncoding(
                         rawData: rawData,
@@ -4858,7 +4826,6 @@ public actor Server {
                 }
 
                 // Handle request and get response
-                let resolved = try resolveRequest()
                 var response: Response<AnyMethod>
                 if !resourceSources.isEmpty,
                     let served = try await Self.builtInResources(
@@ -5713,7 +5680,7 @@ public actor Server {
         Batch(
             items: batch.items.map { item in
                 guard case .request(let request) = item, !admit(request.id) else { return item }
-                return .invalid(id: request.id, reason: Self.inProgress(request.id))
+                return .invalid(id: request.id, error: .invalidRequest(Self.inProgress(request.id)))
             })
     }
 
@@ -5807,54 +5774,34 @@ extension Server.Batch: Decodable {
 }
 
 extension Server.Batch.Item: Decodable {
-    private enum CodingKeys: String, CodingKey {
-        case id
-    }
-
-    /// Classifies an item as ``JSONRPCMessageKind`` does for a single
-    /// message. An item that is not a request, a notification or a response
-    /// is invalid: its -32600 carries its `id` when it is a string or an
-    /// integer. An unreadable response is an ``invalidResponse(answering:reason:)``,
-    /// because its `id` names a request of this server, not one of the peer.
     init(from decoder: Decoder) throws {
-        let format = "Invalid batch item format"
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
-            _ = try? Value(from: decoder)
-            self = .invalid(id: nil, reason: format)
-            return
-        }
-        let isNull = (try? container.decodeNil(forKey: .id)) == true
-        let id = isNull ? nil : try? container.decode(ID.self, forKey: .id)
-
         switch try? JSONRPCMessageKind(from: decoder) {
         case .invalid(_, let id, let reason):
-            self = .invalid(id: id, reason: reason)
-        case .request:
+            self = .invalid(id: id, error: .invalidRequest(reason))
+        case .request(let id, _):
             if let request = try? Request<AnyMethod>(from: decoder) {
                 self = .request(request)
             } else {
-                self = .invalid(id: id, reason: format)
+                self = .invalid(id: id, error: .invalidParams("Invalid params field"))
             }
         case .notification:
             if let notification = try? Message<AnyNotification>(from: decoder) {
                 self = .notification(notification)
             } else {
-                self = .invalid(id: nil, reason: format)
+                self = .unreadableNotification
             }
-        case .response:
+        case .response(let id):
             if let response = try? Response<AnyMethod>(from: decoder) {
                 self = .response(response)
             } else {
-                self = .invalidResponse(answering: id, reason: format)
+                self = .invalidResponse(answering: id, invalidVersion: false)
             }
-        case .invalidResponse:
-            self = .invalidResponse(answering: id, reason: InvalidRequestReason.jsonrpc)
+        case .invalidResponse(let id):
+            self = .invalidResponse(answering: id, invalidVersion: true)
         case nil:
-            // Neither a request, a notification nor a response, such as
-            // `{"jsonrpc": "2.0", "id": 7}`. One with a `result` or an `error`
-            // is classified as a response whenever its `id` can be read, so
-            // its `id` here is `nil`.
-            self = .invalid(id: id, reason: format)
+            self = .invalid(
+                id: JSONRPCMessageKind.EnvelopeID(from: decoder).id,
+                error: .invalidRequest("Invalid JSON-RPC message"))
         }
     }
 }
