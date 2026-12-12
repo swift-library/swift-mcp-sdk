@@ -1044,13 +1044,15 @@ struct StatefulHTTPServerTransportTests {
 
         #expect(responses.map(\.statusCode).sorted() == [200, 400])
         let created = try #require(responses.first { $0.statusCode == 200 })
-        let refused = try #require(responses.first { $0.statusCode == 400 })
+        let refusedIndex = try #require(responses.firstIndex { $0.statusCode == 400 })
+        let refused = responses[refusedIndex]
         #expect(created.headers[HTTPHeaderName.sessionID] != nil)
         let refusedBody = try JSONDecoder().decode(Value.self, from: try #require(refused.bodyData))
         expectWire(
             refusedBody,
             matches: [
                 "jsonrpc": "2.0",
+                "id": .string(String(refusedIndex + 1)),
                 "error": [
                     "code": .int(MCPError.Code.invalidRequest.rawValue),
                     "message": "Invalid Request: Bad Request: Session already initialized",

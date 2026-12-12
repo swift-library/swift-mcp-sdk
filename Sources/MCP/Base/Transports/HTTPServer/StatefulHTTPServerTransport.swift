@@ -802,6 +802,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
             return .error(
                 statusCode: 400,
                 .invalidRequest("Bad Request: Session already initialized"),
+                id: requestID,
                 sessionID: unverifiedEchoedSessionID(for: request)
             )
         }

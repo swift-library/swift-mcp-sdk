@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 import Testing
 
 @testable import MCP
@@ -263,7 +264,9 @@ struct StreamRequestIDTests {
     func unreadableAnswerFailsRequest(_ example: (String, Bool), batched: Bool) async throws {
         let (template, repliesToVersion) = example
         let server = await makeServer()
-        let (peer, serverEnd) = InMemoryTransport.makePair()
+        let logs = CapturingLogHandler(minimumLevel: .error)
+        let logger = Logger(label: "correlation-test") { _ in logs }
+        let (peer, serverEnd) = InMemoryTransport.makePair(logger: logger)
         try await server.start(transport: serverEnd)
         try await peer.connect()
         var messages = await peer.receive().makeAsyncIterator()
@@ -292,6 +295,9 @@ struct StreamRequestIDTests {
                     "jsonrpc": "2.0", "id": .null,
                     "error": ["code": -32600, "message": .string("Invalid Request: \(detail)")],
                 ])
+        } else {
+            #expect(logs.messages == ["Error decoding response"])
+            #expect(logs.entries.first?.metadata.isEmpty == true)
         }
         try #require(await eventually { await server.inFlightErrorReplyCount == 0 })
         try await peer.send(Data(#"{"jsonrpc":"2.0","id":"sentinel","method":"ping"}"#.utf8))
