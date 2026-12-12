@@ -905,6 +905,14 @@ enum SkillFrontmatter {
         }
     }
 
+    // Frontmatter must round-trip through Value's JSON representation.
+    private static func floatingPoint(_ number: Double, text: String) throws -> Value {
+        guard number.isFinite, number.rounded() != number || Int(exactly: number) != nil else {
+            throw Failure.invalidValue(text)
+        }
+        return .double(number)
+    }
+
     // MARK: - YAML 1.2 core schema
 
     /// The YAML 1.2 core schema, with the patterns of the `yaml` npm package.
@@ -932,10 +940,10 @@ enum SkillFrontmatter {
             case Tag.Name.float.rawValue:
                 // A float written as one: `!!float 1` is refused, as by `yaml`.
                 if isNonFinite(text) { throw Failure.invalidValue(text) }
-                guard isFloat(text, fractionOrExponent: true), let double = Double(text), double.isFinite else {
+                guard isFloat(text, fractionOrExponent: true), let double = Double(text) else {
                     throw Failure.invalidValue("!!float \(text)")
                 }
-                return .double(double)
+                return try floatingPoint(double, text: text)
             default:
                 throw Failure.unsupportedTag(tag)
             }
@@ -958,13 +966,11 @@ enum SkillFrontmatter {
         static func number(_ text: String) throws -> Value? {
             if let integer = try integer(text) { return integer }
             if isNonFinite(text) { throw Failure.invalidValue(text) }
-            guard isFloat(text), let double = Double(text), double.isFinite else { return nil }
-            return .double(double)
+            guard isFloat(text), let double = Double(text) else { return nil }
+            return try floatingPoint(double, text: text)
         }
 
-        /// `[-+]?[0-9]+`, `0o[0-7]+` or `0x[0-9a-fA-F]+`. Beyond `Int`, a
-        /// double, as JSON numbers are; beyond a double, refused: infinity has
-        /// no JSON value.
+        /// Parse integer literals directly so an overflow cannot round into range.
         static func integer(_ text: String) throws -> Value? {
             let utf8 = Array(text.utf8)
             func all(_ bytes: ArraySlice<UInt8>, _ allowed: (UInt8) -> Bool) -> Bool {
@@ -982,22 +988,13 @@ enum SkillFrontmatter {
             }
             let signed = utf8.first == UInt8(ascii: "-") || utf8.first == UInt8(ascii: "+")
             guard all(utf8[(signed ? 1 : 0)...], isDigit) else { return nil }
-            if let integer = Int(text) { return .int(integer) }
-            guard let double = Double(text) else { return nil }
-            guard double.isFinite else { throw Failure.invalidValue(text) }
-            return .double(double)
+            guard let integer = Int(text) else { throw Failure.invalidValue(text) }
+            return .int(integer)
         }
 
-        static func radix(_ digits: String, _ radix: Int, text: String) throws -> Value? {
-            if let integer = Int(digits, radix: radix) { return .int(integer) }
-            // Beyond Int: the nearest double, as a JavaScript number.
-            var double = 0.0
-            for character in digits {
-                guard let digit = character.hexDigitValue else { return nil }
-                double = double * Double(radix) + Double(digit)
-            }
-            guard double.isFinite else { throw Failure.invalidValue(text) }
-            return .double(double)
+        static func radix(_ digits: String, _ radix: Int, text: String) throws -> Value {
+            guard let integer = Int(digits, radix: radix) else { throw Failure.invalidValue(text) }
+            return .int(integer)
         }
 
         /// `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`; with
@@ -1058,15 +1055,11 @@ enum SkillFrontmatter {
                 guard let bool = node.bool else { throw Failure.invalidValue("!!bool \(scalar.string)") }
                 return .bool(bool)
             case Tag.Name.int.rawValue:
-                if let integer = node.int { return .int(integer) }
-                guard let double = node.float, double.isFinite else {
-                    throw Failure.invalidValue("!!int \(scalar.string)")
-                }
-                return .double(double)
+                guard let integer = node.int else { throw Failure.invalidValue("!!int \(scalar.string)") }
+                return .int(integer)
             case Tag.Name.float.rawValue:
                 guard let double = node.float else { throw Failure.invalidValue("!!float \(scalar.string)") }
-                guard double.isFinite else { throw Failure.invalidValue(scalar.string) }
-                return .double(double)
+                return try floatingPoint(double, text: scalar.string)
             default:
                 throw Failure.unsupportedTag(tag)
             }

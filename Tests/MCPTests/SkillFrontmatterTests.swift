@@ -42,16 +42,6 @@ struct SkillFrontmatterTests {
             return
         }
         let parsed = try await SkillFrontmatter.parse(yaml)
-        if name == "integers" {
-            // The YAML reference rounds an integer outside Int. Check YAML equivalence
-            // separately from the stricter JSON wire contract.
-            let numbers = try JSONDecoder().decode([String: Double].self, from: Data(expected.utf8))
-            #expect(parsed.count == numbers.count)
-            #expect(parsed.compactMapValues(\.numberValue) == numbers)
-            #expect(throws: EncodingError.self) { try JSONEncoder().encode(Value.object(parsed)) }
-            #expect(throws: DecodingError.self) { try json(expected) }
-            return
-        }
         let value = try json(expected)
         #expect(SkillFrontmatter.equivalent(.object(parsed), value), "\(name): \(parsed) != \(value)")
     }
@@ -66,12 +56,36 @@ struct SkillFrontmatterTests {
         #expect(parsed["d"] == 1.5)
         #expect(parsed["e"] == 16)
         #expect(parsed["f"] == .string("data:text/plain;base64,aGk="))
-        #expect(try await SkillFrontmatter.parse("n: 1" + String(repeating: "0", count: 30))["n"] == 1e30)
     }
 
-    @Test("Integers beyond a double are refused, not infinite")
+    @Test("Frontmatter numbers outside the JSON integer range are refused during parsing")
+    func outOfRangeNumbers() async throws {
+        for schema in [SkillFrontmatter.Schema.core, .yaml11] {
+            for literal in [
+                "1" + String(repeating: "0", count: 246), "9223372036854775808", "-9223372036854775809",
+                "!!int 9223372036854775808", "0x8000000000000000", "!!float 1.0e+246",
+            ] {
+                let document = "---\nname: numbers\ndescription: d\na: \(literal)\n---\n"
+                await #expect(throws: SkillFrontmatter.Failure.self, "\(schema): \(literal)") {
+                    try await SkillFrontmatter.parse(document: document, schema: schema)
+                }
+            }
+
+            let parsed = try await SkillFrontmatter.parse(
+                "lo: \(Int.min)\nhi: \(Int.max)\nitems: [1.25, 1.0, '9223372036854775808']", schema: schema)
+            #expect(parsed["lo"] == .int(Int.min))
+            #expect(parsed["hi"] == .int(Int.max))
+            #expect(parsed["items"] == [.double(1.25), .double(1.0), .string("9223372036854775808")])
+            let data = try JSONEncoder().encode(parsed)
+            let decoded = try JSONDecoder().decode([String: Value].self, from: data)
+            #expect(SkillFrontmatter.matches(parsed, decoded))
+        }
+    }
+
+    @Test("Large decimal, hexadecimal and octal integers are refused")
     func hugeIntegers() async {
         for literal in [
+            "1" + String(repeating: "0", count: 30), "0o1000000000000000000000",
             "1" + String(repeating: "0", count: 400), "-" + String(repeating: "9", count: 400),
             "0x" + String(repeating: "f", count: 300), "0o" + String(repeating: "7", count: 400),
         ] {
