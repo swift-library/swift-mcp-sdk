@@ -195,8 +195,8 @@ operations throw `MCPError.requestFinished` (or `CancellationError` if cancelled
 methods (`Server.notify`, `Server.log`, `Server.requestElicitation`, `Server.requestSampling`,
 `Server.listRoots`) never attach to a request.
 
-Under `StatelessHTTPServerTransport`, `requestID` is the internal routing ID assigned by the
-transport (`mcp-http-<uuid>`), not the client's raw JSON-RPC ID.
+`StatelessHTTPServerTransport` and the JSON mode of `StatefulHTTPServerTransport` assign
+an internal `requestID` for routing. The response restores the client's original JSON-RPC ID.
 
 ## Transports
 
@@ -259,12 +259,22 @@ headers and authentication data there. The stateless transport also implements
 | | `StatefulHTTPServerTransport` | `StatelessHTTPServerTransport` |
 |---|---|---|
 | Revisions | handshake (2025-11-25 and earlier) | 2026-07-28; also handshake requests without a session |
-| HTTP methods | POST, GET (standalone SSE stream), DELETE (end session); others 405 unless a validator answers (2xx, 304, 400 with `WWW-Authenticate`, 401, 403, 405, 421, 503) | POST only; others 405 unless a validator answers (2xx, 304, 400 with `WWW-Authenticate`, 401, 403, 405, 421, 503) |
+| HTTP methods | POST, DELETE (end session), GET (SSE mode only). Others return 405 unless a validator answers (2xx, 304, 400 with `WWW-Authenticate`, 401, 403, 405, 421, 503) | POST only; others 405 unless a validator answers (2xx, 304, 400 with `WWW-Authenticate`, 401, 403, 405, 421, 503) |
 | Session | `Mcp-Session-Id`, one transport and one `Server` per session | none; one shared `Server` |
-| Response | SSE stream per POST; priming event; replay with `Last-Event-ID` | one JSON body, or SSE when notifications precede the response and the client accepts `text/event-stream` |
-| Request ids | client ids | rewritten to `mcp-http-<uuid>` per exchange, restored on the way out |
+| Response | SSE stream per request with priming and replay by default, or one JSON body in `.json` mode | one JSON body, or SSE when notifications precede the response and the client accepts `text/event-stream` |
+| Request ids | client ids for SSE, exchange ids for JSON | rewritten to `mcp-http-<uuid>` per exchange, restored on the way out |
 | Stateless request | 400, -32022, `data.supported` = handshake revisions | served |
-| Error status | 200 (except validation) | 404 for -32601; 400 for -32600, -32602, -32020, -32021, -32022 |
+| Error status | 200 for handler errors except 400 for -32022 | 404 for -32601; 400 for -32600, -32602, -32020, -32021, -32022 |
+
+The stateful transport chooses a response mode for the session. In `.json` mode it binds
+each pending POST to a fresh internal id, retains the original HTTP request for the handler
+and restores the client id on the reply. A late reply cannot reach a new exchange that uses
+the same client id. A client cancellation maps to its current exchange and ends that POST
+with 202. Cancelling the adapter's waiting task releases the waiter and HTTP request with
+503 while the handler can finish. The routing IDs remain available for explicit cancellation
+until a reply, cancellation, reuse of the client id or session shutdown. These IDs count
+toward the session limit of 128 outstanding requests. A new id at capacity receives 429.
+A JSON session has no downstream stream for server requests, notifications or replay.
 
 Route requests with `HTTPRequest.statelessProtocolVersion`: a non-`nil` value is a
 `MCP-Protocol-Version` header that names a revision outside `Version.handshake`. The -32022 answer

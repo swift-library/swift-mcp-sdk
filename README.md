@@ -24,6 +24,11 @@ connects at 2026-07-28, and falls back to `initialize` for older servers;
 `Client.Configuration.handshake` keeps the handshake. See
 [docs/protocol_versions.md](docs/protocol_versions.md).
 
+For [stateful HTTP sessions](docs/protocol.md#stateful-http-server),
+`StatefulHTTPServerTransport` streams responses over SSE by default.
+Use `responseMode: .json` for a single JSON reply per request when the
+server needs neither push notifications nor requests to the client.
+
 At 2026-07-28 the SDK supports server discovery, SEP-2243 request headers,
 `subscriptions/listen` notification streams, multi round-trip requests with
 sealed `requestState`, result caching hints, and the tasks extension; tasks

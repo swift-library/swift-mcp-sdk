@@ -87,10 +87,10 @@ The HTTP server transports take an `HTTPRequest` and return an
   the SSE events, ending with the response.
 - The default validation pipeline checks `Host` and `Origin` only when they
   are present, so a test needs neither.
-- `StatefulHTTPServerTransport` answers the first POST, `initialize`, with an
-  `Mcp-Session-Id` header. Later requests must send it, and POST responses
-  are SSE streams. `Tests/MCPTests/HTTPServerTransportTests.swift` has
-  examples.
+- A successful `initialize` on `StatefulHTTPServerTransport` returns an
+  `Mcp-Session-Id` header. Send it on later requests. Expect a stream by
+  default or read `response.bodyData` for a request in `responseMode: .json`.
+  See [Stateful HTTP server](protocol.md#stateful-http-server).
 - To test `HTTPClientTransport` without a server, pass a
   `URLSessionConfiguration` whose `protocolClasses` contains a `URLProtocol`
   subclass that answers the requests.
