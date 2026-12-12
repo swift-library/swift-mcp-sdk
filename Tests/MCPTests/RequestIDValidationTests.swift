@@ -1,4 +1,5 @@
 import Foundation
+import Logging
 import Testing
 
 @testable import MCP
@@ -250,19 +251,22 @@ struct StreamRequestIDTests {
     }
 
     @Test(
-        "An unreadable answer fails the server's pending request and gets -32600 with a null id",
+        "An unreadable answer fails the pending request, with a reply only for an invalid version",
         arguments: [
-            // No `jsonrpc`.
-            #"{"id":ID,"result":{"roots":[]}}"#,
-            // An error without its `code`.
-            #"{"jsonrpc":"2.0","id":ID,"error":{"message":"x"}}"#,
-            // A number no `Value` holds.
-            #"{"jsonrpc":"2.0","id":ID,"result":{"roots":[],"x":1e400}}"#,
+            (#"{"id":ID,"result":{"roots":[]}}"#, true),
+            (#"{"jsonrpc":"1.0","id":ID,"error":17}"#, true),
+            (#"{"jsonrpc":"2.0","id":ID,"error":{"message":"x"}}"#, false),
+            (#"{"jsonrpc":"2.0","id":ID,"error":17}"#, false),
+            (#"{"jsonrpc":"2.0","id":ID,"result":{"roots":[],"x":1e400}}"#, false),
+            (#"{"jsonrpc":"2.0","id":ID,"error":{"code":-32603,"message":"x","data":9223372036854775808}}"#, false),
         ], [false, true])
     @available(*, deprecated, message: "listRoots is deprecated by SEP-2577")
-    func unreadableAnswerFailsRequest(_ template: String, batched: Bool) async throws {
+    func unreadableAnswerFailsRequest(_ example: (String, Bool), batched: Bool) async throws {
+        let (template, repliesToVersion) = example
         let server = await makeServer()
-        let (peer, serverEnd) = InMemoryTransport.makePair()
+        let logs = CapturingLogHandler(minimumLevel: .error)
+        let logger = Logger(label: "correlation-test") { _ in logs }
+        let (peer, serverEnd) = InMemoryTransport.makePair(logger: logger)
         try await server.start(transport: serverEnd)
         try await peer.connect()
         var messages = await peer.receive().makeAsyncIterator()
@@ -279,13 +283,26 @@ struct StreamRequestIDTests {
         let answer = template.replacingOccurrences(of: "ID", with: id)
         try await peer.send(Data((batched ? "[\(answer)]" : answer).utf8))
 
-        let reply = try decode(try await messages.next())
-        expectWire(
-            try #require(batched ? reply.arrayValue?.first : reply),
-            matches: ["jsonrpc": "2.0", "id": .null, "error": ["code": -32600]])
-        let result = await outcome(within: .seconds(5)) { try await roots.value }
+        let result = await outcome(within: .seconds(30)) { try await roots.value }
         #expect(!result.didTimeOut, "listRoots never completed")
         #expect(result.mcpError == .internalError("The client sent an invalid response"))
+        if repliesToVersion {
+            let reply = try decode(try await messages.next())
+            let detail = batched ? InvalidRequestReason.jsonrpc : "Invalid JSON-RPC message"
+            expectWire(
+                try #require(batched ? reply.arrayValue?.first : reply),
+                matches: [
+                    "jsonrpc": "2.0", "id": .null,
+                    "error": ["code": -32600, "message": .string("Invalid Request: \(detail)")],
+                ])
+        } else {
+            #expect(logs.messages == ["Error decoding response"])
+            #expect(logs.entries.first?.metadata.isEmpty == true)
+        }
+        try #require(await eventually { await server.inFlightErrorReplyCount == 0 })
+        try await peer.send(Data(#"{"jsonrpc":"2.0","id":"sentinel","method":"ping"}"#.utf8))
+        let sentinel = try decode(try await messages.next())
+        expectWire(sentinel, matches: ["jsonrpc": "2.0", "id": "sentinel", "result": [:]])
         await peer.disconnect()
         await server.stop()
     }

@@ -377,12 +377,14 @@ struct HighLevelServerTests {
             .text("never")
         }
 
-        await server.addTool(
-            Tool(name: "uint64_max", description: "Returns UInt64.max in structured output"),
-            arguments: OptionalGreetingArguments.self,
-            output: LargeUIntOutput.self
-        ) { _, _ in
-            LargeUIntOutput(max: UInt64.max)
+        for (name, value) in [("uint64_max", UInt64.max), ("int_max", UInt64(Int.max))] {
+            await server.addTool(
+                Tool(name: name, description: "Returns a large unsigned integer in structured output"),
+                arguments: OptionalGreetingArguments.self,
+                output: LargeUIntOutput.self
+            ) { _, _ in
+                LargeUIntOutput(max: value)
+            }
         }
 
         let client = try await connectPair(server: server, mode: mode)
@@ -476,10 +478,15 @@ struct HighLevelServerTests {
         #expect(rootCorruptedMsg == "Invalid arguments for tool 'root_data_corrupted': Invalid arguments.")
         #expect(!rootCorruptedMsg.contains("SECRET_ROOT_DATA_CORRUPTED"))
 
-        // Structured output and JSON text block must serialize identical numbers for UInt64.max
-        let uint64Res = try await client.callTool(name: "uint64_max")
+        let overflow = try await client.callTool(name: "uint64_max")
+        #expect(overflow.isError)
+        #expect(overflow.structuredContent == nil)
+
+        // Both representations must preserve every digit at the supported integer boundary.
+        let uint64Res = try await client.callTool(name: "int_max")
         #expect(!uint64Res.isError)
         let structured = try #require(uint64Res.structuredContent)
+        #expect(structured.objectValue?["max"] == .int(Int.max))
         let textJSON = try #require(uint64Res.content.first?.textValue)
         let sortedEncoder = JSONEncoder()
         sortedEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]

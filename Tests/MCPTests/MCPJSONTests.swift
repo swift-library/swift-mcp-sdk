@@ -398,6 +398,7 @@ struct MCPJSONTests {
 
     @Test("Differential oracle: every non-nil TopLevelJSONScanner result matches JSONSerialization and JSONRPCMessageKind")
     func differentialParityAgainstFoundation() throws {
+        let oversizedNumber = #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":9999999999999999999.999999999999999999e100}}"#
         let corpus: [String] = [
             // Clean requests
             #"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
@@ -435,7 +436,7 @@ struct MCPJSONTests {
             #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1\#(String(repeating: "0", count: 165))}}"#,
             #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":0.\#(String(repeating: "0", count: 128))1}}"#,
             #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":0.\#(String(repeating: "0", count: 127))1e-1}}"#,
-            #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":9999999999999999999.999999999999999999e100}}"#,
+            oversizedNumber,
             #"{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":9999999999999999999.999999999999999999e-100}}"#,
             #"{"jsonrpc":"2.0","id":1,"result":{"n":01}}"#,
         ]
@@ -448,11 +449,16 @@ struct MCPJSONTests {
                 continue
             }
 
-            // Invariant 1: Foundation's JSONSerialization AND JSONDecoder (Value) MUST accept
-            // any payload the scanner accepts.
+            // The scanner reads the envelope even when a number in the payload
+            // cannot be represented by Value. This preserves the request ID.
             let objAny = try JSONSerialization.jsonObject(with: data)
             let obj = try #require(objAny as? [String: Any], "Expected JSON object for: \(text)")
-            _ = try decoder.decode(Value.self, from: data)
+            if text == oversizedNumber {
+                #expect(throws: DecodingError.self) { try decoder.decode(Value.self, from: data) }
+                #expect(scanned.id == .number(1))
+            } else {
+                _ = try decoder.decode(Value.self, from: data)
+            }
 
             // Invariant 2: jsonrpc version check matches Foundation.
             let expectedIs20 = (obj["jsonrpc"] as? String) == "2.0"
@@ -495,11 +501,17 @@ struct MCPJSONTests {
             if let idRange = scanned.idValueRange {
                 let replacement = ID.string("rewritten-\(text.count)")
                 let spliced = TopLevelJSONScanner.splice(data, range: idRange, with: MCPJSON.encodeID(replacement))
-                let beforeVal = try decoder.decode(Value.self, from: data)
-                let afterVal = try decoder.decode(Value.self, from: spliced)
-                var expectedDict = try #require(beforeVal.objectValue)
-                expectedDict["id"] = .string("rewritten-\(text.count)")
-                #expect(afterVal == .object(expectedDict))
+                if text == oversizedNumber {
+                    let expected = text.replacingOccurrences(of: #""id":1"#, with: #""id":"rewritten-\#(text.count)""#)
+                    #expect(spliced == Data(expected.utf8))
+                    #expect(throws: DecodingError.self) { try decoder.decode(Value.self, from: spliced) }
+                } else {
+                    let beforeVal = try decoder.decode(Value.self, from: data)
+                    let afterVal = try decoder.decode(Value.self, from: spliced)
+                    var expectedDict = try #require(beforeVal.objectValue)
+                    expectedDict["id"] = .string("rewritten-\(text.count)")
+                    #expect(afterVal == .object(expectedDict))
+                }
             }
 
             // Invariant 8: JSONRPCMessageKind agrees on valid 2.0 requests, notifications, and responses.

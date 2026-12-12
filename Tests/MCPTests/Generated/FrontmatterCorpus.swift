@@ -4,7 +4,8 @@
 let frontmatterCorpus: [(name: String, yaml: String, json: String?)] = [
     ("minimal", "name: pdf-processing\ndescription: Extract, fill, and assemble PDF documents", "{\"name\":\"pdf-processing\",\"description\":\"Extract, fill, and assemble PDF documents\"}"),
     ("metadata", "name: refunds\ndescription: Process refunds\nlicense: Apache-2.0\nmetadata:\n  version: \"2.1.0\"\n  owner: billing", "{\"name\":\"refunds\",\"description\":\"Process refunds\",\"license\":\"Apache-2.0\",\"metadata\":{\"version\":\"2.1.0\",\"owner\":\"billing\"}}"),
-    ("integers", "a: 1\nb: -0\nc: +12\nd: 0o14\ne: 0x1F\nf: 007\ng: 12345678901234567890", "{\"a\":1,\"b\":0,\"c\":12,\"d\":12,\"e\":31,\"f\":7,\"g\":12345678901234567000}"),
+    ("integers", "a: 1\nb: -0\nc: +12\nd: 0o14\ne: 0x1F\nf: 007", "{\"a\":1,\"b\":0,\"c\":12,\"d\":12,\"e\":31,\"f\":7}"),
+    ("integer outside Int", "g: 12345678901234567890", nil),
     ("floats", "a: 1.5\nb: .5\nc: 1.\nd: -1.5E-3\ne: 1e3\nf: +2.0\ng: 0.1", "{\"a\":1.5,\"b\":0.5,\"c\":1,\"d\":-0.0015,\"e\":1000,\"f\":2,\"g\":0.1}"),
     ("yaml 1.1 numbers are strings", "a: 1_000\nb: 0b101\nc: 1:30\nd: 0o9\ne: 0xG", "{\"a\":\"1_000\",\"b\":\"0b101\",\"c\":\"1:30\",\"d\":\"0o9\",\"e\":\"0xG\"}"),
     ("booleans", "a: true\nb: True\nc: TRUE\nd: false\ne: False\nf: FALSE", "{\"a\":true,\"b\":true,\"c\":true,\"d\":false,\"e\":false,\"f\":false}"),

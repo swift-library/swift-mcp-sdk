@@ -27,7 +27,8 @@ const { version } = require("yaml/package.json");
 const cases = [
   ["minimal", "name: pdf-processing\ndescription: Extract, fill, and assemble PDF documents"],
   ["metadata", "name: refunds\ndescription: Process refunds\nlicense: Apache-2.0\nmetadata:\n  version: \"2.1.0\"\n  owner: billing"],
-  ["integers", "a: 1\nb: -0\nc: +12\nd: 0o14\ne: 0x1F\nf: 007\ng: 12345678901234567890"],
+  ["integers", "a: 1\nb: -0\nc: +12\nd: 0o14\ne: 0x1F\nf: 007"],
+  ["integer outside Int", "g: 12345678901234567890", "an integer rounded to a JavaScript number"],
   ["floats", "a: 1.5\nb: .5\nc: 1.\nd: -1.5E-3\ne: 1e3\nf: +2.0\ng: 0.1"],
   ["yaml 1.1 numbers are strings", "a: 1_000\nb: 0b101\nc: 1:30\nd: 0o9\ne: 0xG"],
   ["booleans", "a: true\nb: True\nc: TRUE\nd: false\ne: False\nf: FALSE"],

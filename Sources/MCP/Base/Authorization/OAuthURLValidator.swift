@@ -9,6 +9,10 @@ import Foundation
     import Glibc
 #elseif canImport(Musl)
     import Musl
+#elseif os(Windows)
+    import let WinSDK.AF_INET
+    import let WinSDK.AF_INET6
+    import func WinSDK.inet_pton
 #endif
 
 /// Internal protocol for URL security validation in OAuth flows.
@@ -275,15 +279,34 @@ struct OAuthURLPolicy: Sendable {
 
     /// Parses a canonical or non-canonical numeric IPv4 literal (including
     /// octal, hex, shorthand like `127.1`, single integer, or trailing dot)
-    /// into 4 octets in network byte order via `inet_aton`.
+    /// into 4 octets in network byte order.
     private static func parseLooseIPv4(_ host: String) -> [UInt8]? {
         let trimmed = host.hasSuffix(".") ? String(host.dropLast()) : host
         guard !trimmed.isEmpty, trimmed.first?.isNumber == true,
             trimmed.allSatisfy({ $0.isHexDigit || $0 == "." || $0 == "x" })
         else { return nil }
-        var address = in_addr()
-        guard inet_aton(trimmed, &address) != 0 else { return nil }
-        let value = UInt32(bigEndian: address.s_addr)
+        #if os(Windows)
+            // Winsock has no inet_aton. Use its Berkeley-compatible component
+            // widths without inet_addr's ambiguous all-ones failure sentinel.
+            let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            guard (1...4).contains(parts.count) else { return nil }
+            var value: UInt32 = 0
+            for (index, part) in parts.enumerated() {
+                let width = index == parts.count - 1 ? 8 * (5 - parts.count) : 8
+                let component: UInt32?
+                if part.hasPrefix("0x") {
+                    component = UInt32(part.dropFirst(2), radix: 16)
+                } else {
+                    component = UInt32(part, radix: part.hasPrefix("0") ? 8 : 10)
+                }
+                guard let component, UInt64(component) < (1 << width) else { return nil }
+                value = (value << width) | component
+            }
+        #else
+            var address = in_addr()
+            guard inet_aton(trimmed, &address) != 0 else { return nil }
+            let value = UInt32(bigEndian: address.s_addr)
+        #endif
         return [
             UInt8((value >> 24) & 0xff),
             UInt8((value >> 16) & 0xff),
@@ -375,15 +398,10 @@ struct OAuthURLPolicy: Sendable {
             || bytes.prefix(6).elementsEqual([0, 0x64, 0xff, 0x9b, 0, 1])  // 64:ff9b:1::/48
     }
 
-    /// Whether resolvers read `host` as an IPv4 address (`inet_aton`).
+    /// Whether resolvers read `host` as an IPv4 address.
     private static func isNumericIPv4(_ host: String) -> Bool {
         // Resolvers drop a trailing root label: `10.0.0.1.` is 10.0.0.1.
-        let host = host.hasSuffix(".") ? String(host.dropLast()) : host
-        guard !host.isEmpty, host.first?.isNumber == true,
-            host.allSatisfy({ $0.isHexDigit || $0 == "." || $0 == "x" })
-        else { return false }
-        var address = in_addr()
-        return inet_aton(host, &address) != 0
+        parseLooseIPv4(host) != nil
     }
 }
 

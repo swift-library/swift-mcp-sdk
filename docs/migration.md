@@ -1126,8 +1126,8 @@ failing it:
 | `Client.HandlerContext.Origin` | `.unknown(_:)`: an origin added in a later revision (such as a view-host bridge) | frozen 3-case enum |
 
 An unknown block or elicitation `params` encodes back to the same JSON value as
-received, except that a number is read as an `Int` or a `Double`, so one
-outside their range or precision is rounded. The bytes can differ: key order,
+received within the supported numeric range. The Swift Library fork rejects
+integers outside the range of `Int`. Fractions use `Double` precision. The bytes can differ: key order,
 whitespace, string escapes and number formatting may change. An unknown
 `InputRequest` is written back with only its `method` and `params`, and with
 `"params": {}` when it had none. An exhaustive `switch` needs the new case or a
