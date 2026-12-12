@@ -244,9 +244,22 @@ actor HTTPApp {
     private func createSessionAndHandle(_ request: HTTPRequest) async -> HTTPResponse {
         let sessionID = UUID().uuidString
 
+        let jsonMode = request.value(forHeader: "X-Conformance-Response-Mode") == "json"
+        var sessionValidators = validators
+        if jsonMode {
+            let resourceURL = URL(string: "http://127.0.0.1:\(configuration.port)\(configuration.endpoint)")!
+            sessionValidators.append(BearerTokenValidator(
+                resourceMetadataURL: resourceURL,
+                resourceIdentifier: resourceURL,
+                tokenVerifier: { token, _, _ in
+                    token == "conformance-test-token" ? .valid(BearerTokenInfo()) : .invalidToken()
+                }
+            ))
+        }
         let transport = StatefulHTTPServerTransport(
+            responseMode: jsonMode ? .json : .sse,
             sessionIDGenerator: FixedSessionIDGenerator(sessionID: sessionID),
-            validators: validators,
+            validators: sessionValidators,
             retryInterval: configuration.retryInterval,
             logger: logger
         )

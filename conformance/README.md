@@ -35,6 +35,16 @@ fixture.
   `pipeTo` write that arrives after the harness cancels the reader, and nothing handles it.
   Whether it happens depends on when the server's events arrive.
 
+The default server leg also runs the independent stateful JSON wire scenario. It opts in with
+`X-Conformance-Response-Mode: json` on initialize and uses the fixture-only bearer token
+`conformance-test-token`. It checks initialization, session continuity, JSON responses,
+authenticated GET rejection, and session deletion without changing the scored harness results.
+To run it against an already-running fixture:
+
+```sh
+node scripts/conformance-stateful-json-wire.mjs http://127.0.0.1:3001/mcp
+```
+
 ## One scenario
 
 ```sh

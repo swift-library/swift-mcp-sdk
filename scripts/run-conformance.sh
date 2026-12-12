@@ -302,5 +302,9 @@ fi
 if [[ "$MODE" == "server" || "$MODE" == "both" ]]; then
   start_server
   run_leg_role server || STATUS=1
+  if [[ -z "$SPEC_VERSION" && -z "$REQUIREMENTS" && "$UPDATE_BASELINE" -eq 0 ]]; then
+    log_info "Running stateful JSON wire scenario..."
+    node "$ROOT/scripts/conformance-stateful-json-wire.mjs" "http://127.0.0.1:$PORT/mcp" || STATUS=1
+  fi
 fi
 exit "$STATUS"
