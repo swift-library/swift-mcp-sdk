@@ -5358,6 +5358,132 @@ struct StatefulHTTPJSONResponseTests {
         await transport.disconnect()
     }
 
+    @Test("Explicit cancellation reaches a server handler after its HTTP waiter is abandoned")
+    func cancellationAfterAbandonment() async throws {
+        actor HandlerState {
+            private(set) var requestID: ID?
+            private(set) var didFinish = false
+            private(set) var cancelled = false
+            func started(_ id: ID?) { requestID = id }
+            func finished(cancelled: Bool) {
+                didFinish = true
+                self.cancelled = cancelled
+            }
+        }
+        let state = HandlerState()
+        let (suspension, continuation) = AsyncStream<Void>.makeStream()
+        let transport = StatefulHTTPServerTransport(responseMode: .json, validators: [SessionValidator()])
+        let server = Server(info: .init(name: "s", version: "1"), capabilities: .init(tools: .init()))
+        await server.setHandler(for: CallTool.self) { _, context in
+            await state.started(context.requestID)
+            var iterator = suspension.makeAsyncIterator()
+            _ = await iterator.next()
+            await state.finished(cancelled: Task.isCancelled)
+            return .init(content: [])
+        }
+        try await server.start(transport: transport)
+        defer {
+            continuation.finish()
+            Task { await server.stop() }
+        }
+        let initialized = await outcome(within: .seconds(30)) {
+            await transport.handleRequest(makeStatefulPOSTRequest(body: makeInitializeBody()))
+        }
+        guard case .returned(let initResponse) = initialized else {
+            Issue.record("initialize did not finish")
+            return
+        }
+        let session = try #require(initResponse.headers[HTTPHeaderName.sessionID])
+        let ready = await transport.handleRequest(makeStatefulPOSTRequest(body: makeNotificationBody(), sessionID: session))
+        #expect(ready.statusCode == 202)
+        let body = Data(#"{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"hold"}}"#.utf8)
+        let post = Task { await transport.handleRequest(makeStatefulPOSTRequest(body: body, sessionID: session)) }
+        try #require(await eventually { await state.requestID != nil })
+        let internalID = try #require(await state.requestID)
+        #expect(internalID != .string("call"))
+        #expect(await transport.httpRequest(for: internalID) != nil)
+
+        post.cancel()
+        let abandoned = await outcome(within: .seconds(30)) { await post.value }
+        #expect(!abandoned.didTimeOut)
+        #expect(await transport.httpRequest(for: internalID) == nil)
+        #expect(await !state.didFinish)
+        #expect(await !state.cancelled)
+
+        let cancellation = Data(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"call"}}"#.utf8)
+        let accepted = await transport.handleRequest(makeStatefulPOSTRequest(body: cancellation, sessionID: session))
+        #expect(accepted.statusCode == 202)
+        #expect(accepted.bodyData == nil)
+        #expect(await eventually { await state.cancelled })
+
+        let ping = await outcome(within: .seconds(30)) {
+            await transport.handleRequest(makeStatefulPOSTRequest(body: makeRequestBody(id: "call", method: "ping"), sessionID: session))
+        }
+        guard case .returned(let response) = ping else { Issue.record("reused ID did not complete"); return }
+        #expect(response.statusCode == 200)
+        let reply = try JSONDecoder().decode(Value.self, from: #require(response.bodyData))
+        #expect(reply.objectValue?["id"] == "call")
+        #expect(reply.objectValue?["result"] != nil)
+        continuation.finish()
+        await server.stop()
+    }
+
+    @Test("A cancellation validated after ID reuse cannot cancel the replacement")
+    func cancellationDelayedAcrossReuse() async throws {
+        let gate = ValidationGate()
+        let transport = StatefulHTTPServerTransport(responseMode: .json, validators: [
+            GateValidator(gate) { request, _ in
+                guard let body = request.body else { return false }
+                return String(decoding: body, as: UTF8.self).contains("notifications/cancelled")
+            },
+            SessionValidator(),
+        ])
+        try await transport.connect()
+        defer { Task { await gate.open(); await transport.disconnect() } }
+        let messages = JSONModeMessages()
+        let reader = jsonModeReader(transport, into: messages)
+        defer { reader.cancel() }
+        let session = try await jsonModeInitialize(transport, messages: messages)
+        let first = Task { await transport.handleRequest(makeStatefulPOSTRequest(body: makeRequestBody(id: "reuse"), sessionID: session)) }
+        try #require(await eventually { await messages.messages.count >= 2 })
+        let oldID = try #require(await messages.messages[1].objectValue?["id"]?.stringValue)
+        first.cancel()
+        let abandoned = await outcome(within: .seconds(30)) { await first.value }
+        #expect(!abandoned.didTimeOut)
+        #expect(await transport.httpRequest(for: .string(oldID)) == nil)
+
+        let cancellation = Data(#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"reuse"}}"#.utf8)
+        let delayed = Task { await transport.handleRequest(makeStatefulPOSTRequest(body: cancellation, sessionID: session)) }
+        try #require(await eventually { await gate.arrivals == 1 })
+        let second = Task { await transport.handleRequest(makeStatefulPOSTRequest(body: makeRequestBody(id: "reuse"), sessionID: session)) }
+        try #require(await eventually { await messages.messages.count >= 3 })
+        let newID = try #require(await messages.messages[2].objectValue?["id"]?.stringValue)
+        #expect(newID != oldID)
+        await gate.open()
+        let accepted = await outcome(within: .seconds(30)) { await delayed.value }
+        guard case .returned(let cancelResponse) = accepted else { Issue.record("cancellation did not finish"); return }
+        #expect(cancelResponse.statusCode == 202)
+
+        let marker = makeNotificationBody(method: "notifications/test-marker")
+        #expect(await transport.handleRequest(makeStatefulPOSTRequest(body: marker, sessionID: session)).statusCode == 202)
+        try #require(await eventually { await messages.messages.contains { $0.objectValue?["method"] == "notifications/test-marker" } })
+        let delivered = await messages.messages
+        let cancellations = delivered.filter { $0.objectValue?["method"] == "notifications/cancelled" }
+        #expect(cancellations.count <= 1)
+        if let cancellation = cancellations.first {
+            #expect(cancellation.objectValue?["params"]?.objectValue?["requestId"] == .string(oldID))
+        }
+        try await transport.send(jsonModeResponse(id: oldID, result: ["which": "old"]))
+        try await transport.send(jsonModeResponse(id: newID, result: ["which": "new"]))
+        let result = await outcome(within: .seconds(30)) { await second.value }
+        guard case .returned(let response) = result else { Issue.record("replacement did not finish"); return }
+        #expect(response.statusCode == 200)
+        let reply = try JSONDecoder().decode(Value.self, from: #require(response.bodyData))
+        #expect(reply.objectValue?["id"] == "reuse")
+        #expect(reply.objectValue?["result"]?.objectValue?["which"] == "new")
+        await transport.disconnect()
+    }
+
     @Test("Outgoing notifications are ignored and server requests fail promptly")
     func outboundMessages() async throws {
         let transport = StatefulHTTPServerTransport(responseMode: .json, validators: [SessionValidator()])
