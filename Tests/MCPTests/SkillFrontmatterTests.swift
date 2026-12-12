@@ -42,6 +42,16 @@ struct SkillFrontmatterTests {
             return
         }
         let parsed = try await SkillFrontmatter.parse(yaml)
+        if name == "integers" {
+            // The YAML reference rounds an integer outside Int. Check YAML equivalence
+            // separately from the stricter JSON wire contract.
+            let numbers = try JSONDecoder().decode([String: Double].self, from: Data(expected.utf8))
+            #expect(parsed.count == numbers.count)
+            #expect(parsed.compactMapValues(\.numberValue) == numbers)
+            #expect(throws: EncodingError.self) { try JSONEncoder().encode(Value.object(parsed)) }
+            #expect(throws: DecodingError.self) { try json(expected) }
+            return
+        }
         let value = try json(expected)
         #expect(SkillFrontmatter.equivalent(.object(parsed), value), "\(name): \(parsed) != \(value)")
     }
