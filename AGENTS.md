@@ -5,6 +5,17 @@ Guidance for AI coding agents, and the humans driving them, working on the Swift
 [CLAUDE.md](CLAUDE.md) has the architecture notes (protocol versions, stateless serving, the
 request lifecycle, the conformance ratchet).
 
+## Fork Maintenance
+
+- Maintain Swift Library patches on `fork/swift-library`. Before each sync, fetch
+  `upstream` and compare the release line with the base in [FORK.md](FORK.md).
+- On a temporary branch, test the selected upstream tag against the guarantees
+  in `FORK.md`. Replay only patches still needed and update the recorded base.
+- Run the upstream checks and the fork's platform and consumer checks. Pass the
+  upstream tag to `scripts/ci/api-breakage.sh` for an explicit API comparison.
+- Derive each fork snapshot version from the upstream tag and a fork revision.
+  Keep published tags immutable and preserve commits pinned by consumers.
+
 ## Agent Behavior Policy
 
 AI agents should:
